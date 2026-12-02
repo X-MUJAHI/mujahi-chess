@@ -17,6 +17,22 @@ export interface LicenseKeyRecord {
   usageCount: number;
 }
 
+export interface UserProfileRecord {
+  installId: string;
+  allowed: boolean;
+  note: string;
+  activeKey: string;
+  tier: 'free' | 'temporary' | 'premium' | 'unlimited';
+  engineProvider: string;
+  extensionVersion: string;
+  userAgent: string;
+  firstSeenAt: string;
+  lastSeenAt: string;
+  moveCount: number;
+  movesRemain: number;
+  adminUpdatedAt?: string;
+}
+
 export interface DownloadConfig {
   url: string;
   label: string;
@@ -29,12 +45,16 @@ export interface DownloadConfig {
 export interface StoreData {
   downloadConfig: DownloadConfig;
   keys: LicenseKeyRecord[];
+  users: UserProfileRecord[];
 }
 
 const DATA_DIR = path.resolve(process.cwd(), '.mujahi-data');
 const STORE_PATH = path.join(DATA_DIR, 'store.json');
+const TMP_DATA_DIR = '/tmp/.mujahi-data';
+const TMP_STORE_PATH = path.join(TMP_DATA_DIR, 'store.json');
 const KEY_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const KEY_REGEX = /^M[A-Z0-9]{7}$/;
+const INSTALL_ID_REGEX = /^[a-zA-Z0-9_-]{8,64}$/;
 const MASTER_UNLIMITED_KEY = 'UNLIMITED';
 
 const DEFAULT_STORE: StoreData = {
@@ -48,6 +68,7 @@ const DEFAULT_STORE: StoreData = {
     updatedAt: new Date(0).toISOString(),
   },
   keys: [],
+  users: [],
 };
 
 const ENGINE_DEDUP_TTL_MS = 60_000;
@@ -94,6 +115,7 @@ function cloneStore(data: StoreData): StoreData {
   return {
     downloadConfig: { ...data.downloadConfig },
     keys: data.keys.map((k) => ({ ...k })),
+    users: (data.users || []).map((u) => ({ ...u })),
   };
 }
 
@@ -112,41 +134,61 @@ async function withStoreLock<T>(fn: () => Promise<T>): Promise<T> {
   }
 }
 
+async function readStoreFileIfExists(filePath: string): Promise<Partial<StoreData> | null> {
+  try {
+    const raw = await fs.readFile(filePath, 'utf8');
+    return JSON.parse(raw) as Partial<StoreData>;
+  } catch {
+    return null;
+  }
+}
+
 async function loadStoreUnlocked(): Promise<StoreData> {
   if (globalForStore.__mujahiStoreCache) {
     return cloneStore(globalForStore.__mujahiStoreCache);
   }
 
-  try {
-    const raw = await fs.readFile(STORE_PATH, 'utf8');
-    const parsed = JSON.parse(raw) as Partial<StoreData>;
+  const parsed =
+    (await readStoreFileIfExists(STORE_PATH)) ||
+    (await readStoreFileIfExists(TMP_STORE_PATH));
+
+  if (parsed) {
     const normalized: StoreData = {
       downloadConfig: {
         ...DEFAULT_STORE.downloadConfig,
         ...(parsed.downloadConfig || {}),
       },
       keys: Array.isArray(parsed.keys) ? parsed.keys : [],
+      users: Array.isArray(parsed.users) ? parsed.users : [],
     };
     globalForStore.__mujahiStoreCache = normalized;
     return cloneStore(normalized);
-  } catch {
-    const seeded = cloneStore(DEFAULT_STORE);
-    seeded.downloadConfig.updatedAt = new Date().toISOString();
-    globalForStore.__mujahiStoreCache = seeded;
-    await persistStoreUnlocked(seeded);
-    return cloneStore(seeded);
   }
+
+  const seeded = cloneStore(DEFAULT_STORE);
+  seeded.downloadConfig.updatedAt = new Date().toISOString();
+  globalForStore.__mujahiStoreCache = seeded;
+  await persistStoreUnlocked(seeded);
+  return cloneStore(seeded);
+}
+
+async function writeAtomicJson(dir: string, targetPath: string, data: StoreData): Promise<void> {
+  await fs.mkdir(dir, { recursive: true });
+  const tmpPath = `${targetPath}.${crypto.randomBytes(6).toString('hex')}.tmp`;
+  await fs.writeFile(tmpPath, JSON.stringify(data, null, 2), 'utf8');
+  await fs.rename(tmpPath, targetPath);
 }
 
 async function persistStoreUnlocked(data: StoreData): Promise<void> {
   globalForStore.__mujahiStoreCache = cloneStore(data);
   try {
-    await fs.mkdir(DATA_DIR, { recursive: true });
-    const tmpPath = `${STORE_PATH}.${crypto.randomBytes(6).toString('hex')}.tmp`;
-    await fs.writeFile(tmpPath, JSON.stringify(data, null, 2), 'utf8');
-    await fs.rename(tmpPath, STORE_PATH);
+    await writeAtomicJson(DATA_DIR, STORE_PATH, data);
   } catch {
-    // Keep in-memory state intact even if filesystem is read-only.
+    try {
+      await writeAtomicJson(TMP_DATA_DIR, TMP_STORE_PATH, data);
+    } catch {
+      // Keep in-memory state intact even if both locations are read-only.
+    }
   }
 }
 
@@ -319,30 +361,97 @@ export async function deleteLicenseKey(keyCode: string): Promise<boolean> {
   });
 }
 
-export async function verifyKeyForExtension(rawKey: string): Promise<{
+export function isValidInstallId(id: string): boolean {
+  return typeof id === 'string' && INSTALL_ID_REGEX.test(id.trim());
+}
+
+function isUserBlockedInStore(store: StoreData, installId: string | undefined): boolean {
+  if (!installId || !isValidInstallId(installId)) return false;
+  const cleanId = installId.trim();
+  const profile = store.users.find((u) => u.installId === cleanId);
+  return Boolean(profile && profile.allowed === false);
+}
+
+function touchUserInStore(
+  store: StoreData,
+  installId: string | undefined,
+  opts: { activeKey?: string; tier?: UserProfileRecord['tier']; movesRemain?: number; incrementMoves?: number }
+): void {
+  if (!installId || !isValidInstallId(installId)) return;
+  const cleanId = installId.trim();
+  const now = new Date().toISOString();
+  const idx = store.users.findIndex((u) => u.installId === cleanId);
+  const inc = Math.max(0, Math.floor(opts.incrementMoves || 0));
+  if (idx === -1) {
+    store.users.unshift({
+      installId: cleanId,
+      allowed: true,
+      note: '',
+      activeKey: opts.activeKey || '',
+      tier: opts.tier || 'free',
+      engineProvider: 'hosted',
+      extensionVersion: '2.1.0',
+      userAgent: '',
+      firstSeenAt: now,
+      lastSeenAt: now,
+      moveCount: inc,
+      movesRemain: typeof opts.movesRemain === 'number' ? opts.movesRemain : -1,
+    });
+  } else {
+    const cur = store.users[idx];
+    store.users[idx] = {
+      ...cur,
+      activeKey: opts.activeKey !== undefined ? opts.activeKey : cur.activeKey,
+      tier: opts.tier || cur.tier,
+      movesRemain: typeof opts.movesRemain === 'number' ? opts.movesRemain : cur.movesRemain,
+      lastSeenAt: now,
+      moveCount: cur.moveCount + inc,
+    };
+  }
+}
+
+export async function verifyKeyForExtension(
+  rawKey: string,
+  rawInstallId?: string
+): Promise<{
   valid: boolean;
   isPremium?: boolean;
   moves_remain?: number;
   max_depth?: number;
   unlimited?: boolean;
+  accessBlocked?: boolean;
   error?: string;
 }> {
   const key = typeof rawKey === 'string' ? rawKey.trim().toUpperCase() : '';
-  if (key === MASTER_UNLIMITED_KEY) {
-    return {
-      valid: true,
-      isPremium: true,
-      moves_remain: 0,
-      max_depth: PREMIUM_MAX_DEPTH,
-      unlimited: true,
-    };
-  }
-  if (!KEY_REGEX.test(key)) {
-    return { valid: false, error: 'Key must be 8 characters starting with M.' };
-  }
+  const installId = typeof rawInstallId === 'string' ? rawInstallId.trim() : '';
 
   return withStoreLock(async () => {
     const store = await loadStoreUnlocked();
+    if (isUserBlockedInStore(store, installId)) {
+      return {
+        valid: false,
+        accessBlocked: true,
+        error: 'Extension access has been disabled by the administrator.',
+      };
+    }
+
+    if (key === MASTER_UNLIMITED_KEY) {
+      if (isValidInstallId(installId)) {
+        touchUserInStore(store, installId, { activeKey: key, tier: 'unlimited', movesRemain: -1 });
+        await persistStoreUnlocked(store);
+      }
+      return {
+        valid: true,
+        isPremium: true,
+        moves_remain: 0,
+        max_depth: PREMIUM_MAX_DEPTH,
+        unlimited: true,
+      };
+    }
+    if (!KEY_REGEX.test(key)) {
+      return { valid: false, error: 'Key must be 8 characters starting with M.' };
+    }
+
     const idx = store.keys.findIndex((k) => k.key === key);
     if (idx === -1) {
       return { valid: false, error: 'The key you entered is not valid or has expired.' };
@@ -360,6 +469,13 @@ export async function verifyKeyForExtension(rawKey: string): Promise<{
       ...record,
       lastUsedAt: new Date().toISOString(),
     };
+    if (isValidInstallId(installId)) {
+      touchUserInStore(store, installId, {
+        activeKey: key,
+        tier: record.tier,
+        movesRemain: record.tier === 'premium' ? -1 : (record.movesRemain ?? 0),
+      });
+    }
     await persistStoreUnlocked(store);
 
     if (record.tier === 'premium') {
@@ -374,23 +490,46 @@ export async function verifyKeyForExtension(rawKey: string): Promise<{
   });
 }
 
-export async function consumeMoveForExtension(rawKey: string): Promise<{
+export async function consumeMoveForExtension(
+  rawKey: string,
+  rawInstallId?: string
+): Promise<{
   ok: boolean;
   isPremium?: boolean;
   moves_remain?: number;
   unlimited?: boolean;
+  accessBlocked?: boolean;
   error?: string;
 }> {
   const key = typeof rawKey === 'string' ? rawKey.trim().toUpperCase() : '';
-  if (key === MASTER_UNLIMITED_KEY) {
-    return { ok: true, isPremium: true, unlimited: true };
-  }
-  if (!KEY_REGEX.test(key)) {
-    return { ok: false, error: 'Invalid key format.' };
-  }
+  const installId = typeof rawInstallId === 'string' ? rawInstallId.trim() : '';
 
   return withStoreLock(async () => {
     const store = await loadStoreUnlocked();
+    if (isUserBlockedInStore(store, installId)) {
+      return {
+        ok: false,
+        accessBlocked: true,
+        error: 'Extension access has been disabled by the administrator.',
+      };
+    }
+
+    if (key === MASTER_UNLIMITED_KEY) {
+      if (isValidInstallId(installId)) {
+        touchUserInStore(store, installId, {
+          activeKey: key,
+          tier: 'unlimited',
+          movesRemain: -1,
+          incrementMoves: 1,
+        });
+        await persistStoreUnlocked(store);
+      }
+      return { ok: true, isPremium: true, unlimited: true };
+    }
+    if (!KEY_REGEX.test(key)) {
+      return { ok: false, error: 'Invalid key format.' };
+    }
+
     const idx = store.keys.findIndex((k) => k.key === key);
     if (idx === -1) {
       return { ok: false, error: 'Key not found.' };
@@ -408,6 +547,14 @@ export async function consumeMoveForExtension(rawKey: string): Promise<{
         usageCount: record.usageCount + 1,
         lastUsedAt: now,
       };
+      if (isValidInstallId(installId)) {
+        touchUserInStore(store, installId, {
+          activeKey: key,
+          tier: 'premium',
+          movesRemain: -1,
+          incrementMoves: 1,
+        });
+      }
       await persistStoreUnlocked(store);
       return { ok: true, isPremium: true };
     }
@@ -425,6 +572,14 @@ export async function consumeMoveForExtension(rawKey: string): Promise<{
       usageCount: record.usageCount + 1,
       lastUsedAt: now,
     };
+    if (isValidInstallId(installId)) {
+      touchUserInStore(store, installId, {
+        activeKey: key,
+        tier: 'temporary',
+        movesRemain: nextRemain,
+        incrementMoves: 1,
+      });
+    }
     await persistStoreUnlocked(store);
     return { ok: true, isPremium: false, moves_remain: nextRemain };
   });
@@ -436,30 +591,11 @@ export async function authorizeEngineForKey(params: {
   requestedMaxDepth?: number;
   feature?: EngineFeature;
   charge?: boolean;
+  installId?: string;
 }): Promise<EngineAuthorizationResult> {
   const normalizedKey = typeof params.key === 'string' ? params.key.trim().toUpperCase() : '';
+  const installId = typeof params.installId === 'string' ? params.installId.trim() : '';
   const shouldCharge = params.charge !== false;
-  if (normalizedKey === MASTER_UNLIMITED_KEY) {
-    return {
-      authorized: true,
-      status: 200,
-      tier: 'premium',
-      isPremium: true,
-      moves_remain: null,
-      maxAllowedDepth: PREMIUM_MAX_DEPTH,
-      charged: false,
-      unlimited: true,
-    };
-  }
-  if (!KEY_REGEX.test(normalizedKey)) {
-    return {
-      authorized: false,
-      status: 403,
-      code: 'INVALID_KEY',
-      error: 'License key must be an 8-character code starting with M.',
-    };
-  }
-
   const feature: EngineFeature = params.feature === 'soft-mistakes' ? 'soft-mistakes' : 'analyze';
   const cleanFen = typeof params.fen === 'string' ? params.fen.trim().slice(0, 128) : '';
   const requestedDepth =
@@ -469,6 +605,47 @@ export async function authorizeEngineForKey(params: {
 
   return withStoreLock(async () => {
     const store = await loadStoreUnlocked();
+
+    // Enforce user access block BEFORE unlimited master key or license key checks
+    if (isUserBlockedInStore(store, installId)) {
+      return {
+        authorized: false,
+        status: 403,
+        code: 'ACCESS_DISABLED',
+        error: 'Extension access has been disabled by the administrator.',
+      };
+    }
+
+    if (normalizedKey === MASTER_UNLIMITED_KEY) {
+      if (isValidInstallId(installId)) {
+        touchUserInStore(store, installId, {
+          activeKey: MASTER_UNLIMITED_KEY,
+          tier: 'unlimited',
+          movesRemain: -1,
+          incrementMoves: shouldCharge ? 1 : 0,
+        });
+        await persistStoreUnlocked(store);
+      }
+      return {
+        authorized: true,
+        status: 200,
+        tier: 'premium',
+        isPremium: true,
+        moves_remain: null,
+        maxAllowedDepth: PREMIUM_MAX_DEPTH,
+        charged: false,
+        unlimited: true,
+      };
+    }
+    if (!KEY_REGEX.test(normalizedKey)) {
+      return {
+        authorized: false,
+        status: 403,
+        code: 'INVALID_KEY',
+        error: 'License key must be an 8-character code starting with M.',
+      };
+    }
+
     const idx = store.keys.findIndex((k) => k.key === normalizedKey);
     if (idx === -1) {
       return {
@@ -572,6 +749,14 @@ export async function authorizeEngineForKey(params: {
       usageCount: record.usageCount + 1,
       lastUsedAt: nowIso,
     };
+    if (isValidInstallId(installId)) {
+      touchUserInStore(store, installId, {
+        activeKey: normalizedKey,
+        tier: record.tier,
+        movesRemain: record.tier === 'premium' ? -1 : (nextRemain ?? 0),
+        incrementMoves: 1,
+      });
+    }
     await persistStoreUnlocked(store);
 
     if (dedupKey) {
@@ -587,5 +772,261 @@ export async function authorizeEngineForKey(params: {
       maxAllowedDepth,
       charged: true,
     };
+  });
+}
+
+export async function upsertExtensionProfile(input: {
+  installId: string;
+  activeKey?: string;
+  engineProvider?: string;
+  extensionVersion?: string;
+  userAgent?: string;
+  moveDelta?: number;
+}): Promise<{ allowed: boolean; profile: UserProfileRecord }> {
+  const installId = input.installId.trim();
+  if (!isValidInstallId(installId)) {
+    throw new Error('Invalid installId.');
+  }
+
+  return withStoreLock(async () => {
+    const store = await loadStoreUnlocked();
+    const now = new Date().toISOString();
+    const idx = store.users.findIndex((u) => u.installId === installId);
+
+    const activeKey = typeof input.activeKey === 'string'
+      ? input.activeKey.trim().toUpperCase().slice(0, 32)
+      : idx >= 0 ? store.users[idx].activeKey : '';
+
+    let tier: UserProfileRecord['tier'] = 'free';
+    let movesRemain = -1;
+    if (activeKey === MASTER_UNLIMITED_KEY) {
+      tier = 'unlimited';
+      movesRemain = -1;
+    } else if (KEY_REGEX.test(activeKey)) {
+      const matched = store.keys.find((k) => k.key === activeKey);
+      if (matched) {
+        tier = matched.tier;
+        movesRemain = matched.tier === 'premium' ? -1 : (matched.movesRemain ?? 0);
+      } else {
+        tier = 'temporary';
+      }
+    }
+
+    const moveDelta = Math.max(0, Math.min(50, Math.floor(Number(input.moveDelta) || 0)));
+    const engineProvider =
+      typeof input.engineProvider === 'string' && input.engineProvider.trim()
+        ? input.engineProvider.trim().slice(0, 40)
+        : idx >= 0 ? store.users[idx].engineProvider : 'hosted';
+    const extensionVersion =
+      typeof input.extensionVersion === 'string' && input.extensionVersion.trim()
+        ? input.extensionVersion.trim().slice(0, 24)
+        : idx >= 0 ? store.users[idx].extensionVersion : '2.1.0';
+    const userAgent =
+      typeof input.userAgent === 'string' && input.userAgent.trim()
+        ? input.userAgent.trim().slice(0, 240)
+        : idx >= 0 ? store.users[idx].userAgent : '';
+
+    if (idx === -1) {
+      const created: UserProfileRecord = {
+        installId,
+        allowed: true,
+        note: '',
+        activeKey,
+        tier,
+        engineProvider,
+        extensionVersion,
+        userAgent,
+        firstSeenAt: now,
+        lastSeenAt: now,
+        moveCount: moveDelta,
+        movesRemain,
+      };
+      store.users.unshift(created);
+      await persistStoreUnlocked(store);
+      return { allowed: true, profile: created };
+    }
+
+    const current = store.users[idx];
+    const updated: UserProfileRecord = {
+      ...current,
+      activeKey,
+      tier,
+      engineProvider,
+      extensionVersion,
+      userAgent,
+      lastSeenAt: now,
+      moveCount: current.moveCount + moveDelta,
+      movesRemain,
+    };
+    store.users[idx] = updated;
+    await persistStoreUnlocked(store);
+    return { allowed: updated.allowed, profile: updated };
+  });
+}
+
+export async function listUserProfiles(): Promise<UserProfileRecord[]> {
+  const store = await withStoreLock(() => loadStoreUnlocked());
+  return [...store.users].sort((a, b) => b.lastSeenAt.localeCompare(a.lastSeenAt));
+}
+
+export async function updateUserProfile(
+  installId: string,
+  updates: { allowed?: boolean; note?: string }
+): Promise<UserProfileRecord | null> {
+  const cleanId = installId.trim();
+  if (!isValidInstallId(cleanId)) return null;
+
+  return withStoreLock(async () => {
+    const store = await loadStoreUnlocked();
+    const idx = store.users.findIndex((u) => u.installId === cleanId);
+    if (idx === -1) return null;
+
+    const current = store.users[idx];
+    const next: UserProfileRecord = {
+      ...current,
+      allowed: typeof updates.allowed === 'boolean' ? updates.allowed : current.allowed,
+      note: typeof updates.note === 'string' ? updates.note.trim().slice(0, 200) : current.note,
+      adminUpdatedAt: new Date().toISOString(),
+    };
+    store.users[idx] = next;
+    await persistStoreUnlocked(store);
+    return next;
+  });
+}
+
+export async function deleteUserProfile(installId: string): Promise<boolean> {
+  const cleanId = installId.trim();
+  if (!isValidInstallId(cleanId)) return false;
+
+  return withStoreLock(async () => {
+    const store = await loadStoreUnlocked();
+    const before = store.users.length;
+    store.users = store.users.filter((u) => u.installId !== cleanId);
+    if (store.users.length === before) return false;
+    await persistStoreUnlocked(store);
+    return true;
+  });
+}
+
+export async function mergeStoreSnapshot(incoming: {
+  users?: UserProfileRecord[];
+  keys?: LicenseKeyRecord[];
+  downloadConfig?: DownloadConfig | null;
+}): Promise<StoreData> {
+  return withStoreLock(async () => {
+    const store = await loadStoreUnlocked();
+
+    // 1. Merge downloadConfig by newest updatedAt
+    if (incoming.downloadConfig && isValidDownloadUrl(incoming.downloadConfig.url || '')) {
+      const localTs = Date.parse(store.downloadConfig.updatedAt || '') || 0;
+      const remoteTs = Date.parse(incoming.downloadConfig.updatedAt || '') || 0;
+      if (remoteTs > localTs && (incoming.downloadConfig.url || incoming.downloadConfig.label)) {
+        store.downloadConfig = {
+          url: String(incoming.downloadConfig.url || '').trim().slice(0, 500),
+          label: String(incoming.downloadConfig.label || 'Download Mujahi Chess').trim().slice(0, 60),
+          version: String(incoming.downloadConfig.version || 'v2.1.0').trim().slice(0, 24),
+          fileSize: String(incoming.downloadConfig.fileSize || 'Chrome & Lemur MV3').trim().slice(0, 40),
+          notes: String(incoming.downloadConfig.notes || '').trim().slice(0, 280),
+          updatedAt: incoming.downloadConfig.updatedAt,
+        };
+      }
+    }
+
+    // 2. Merge license keys
+    const keyMap = new Map<string, LicenseKeyRecord>();
+    for (const k of store.keys) {
+      keyMap.set(k.key, k);
+    }
+    if (Array.isArray(incoming.keys)) {
+      for (const remoteKey of incoming.keys) {
+        if (!remoteKey || !KEY_REGEX.test(String(remoteKey.key || '').trim().toUpperCase())) {
+          continue;
+        }
+        const normalizedKey = remoteKey.key.trim().toUpperCase();
+        const localKey = keyMap.get(normalizedKey);
+        if (!localKey) {
+          keyMap.set(normalizedKey, { ...remoteKey, key: normalizedKey });
+        } else {
+          const preferServer = (localKey.usageCount || 0) >= (remoteKey.usageCount || 0);
+          keyMap.set(normalizedKey, {
+            ...localKey,
+            note: localKey.note || remoteKey.note || '',
+            status: preferServer ? localKey.status : remoteKey.status,
+            movesRemain:
+              localKey.tier === 'premium'
+                ? null
+                : Math.min(localKey.movesRemain ?? 0, remoteKey.movesRemain ?? 0),
+            usageCount: Math.max(localKey.usageCount || 0, remoteKey.usageCount || 0),
+            lastUsedAt:
+              (localKey.lastUsedAt || '') >= (remoteKey.lastUsedAt || '')
+                ? localKey.lastUsedAt
+                : remoteKey.lastUsedAt,
+          });
+        }
+      }
+    }
+    store.keys = Array.from(keyMap.values()).sort((a, b) =>
+      b.createdAt.localeCompare(a.createdAt)
+    );
+
+    // 3. Merge user profiles
+    const userMap = new Map<string, UserProfileRecord>();
+    for (const u of store.users) {
+      userMap.set(u.installId, u);
+    }
+    if (Array.isArray(incoming.users)) {
+      for (const remoteUser of incoming.users) {
+        if (!remoteUser || !isValidInstallId(remoteUser.installId)) continue;
+        const localUser = userMap.get(remoteUser.installId);
+        if (!localUser) {
+          userMap.set(remoteUser.installId, {
+            ...remoteUser,
+            allowed: remoteUser.allowed !== false,
+          });
+        } else {
+          const localAdminTs = Date.parse(localUser.adminUpdatedAt || '') || 0;
+          const remoteAdminTs = Date.parse(remoteUser.adminUpdatedAt || '') || 0;
+          const useRemoteAdminFields = remoteAdminTs >= localAdminTs;
+          const useRemoteTelemetry =
+            (remoteUser.lastSeenAt || '') > (localUser.lastSeenAt || '');
+          userMap.set(remoteUser.installId, {
+            ...localUser,
+            allowed: useRemoteAdminFields ? remoteUser.allowed !== false : localUser.allowed,
+            note: useRemoteAdminFields
+              ? (remoteUser.note || localUser.note || '')
+              : (localUser.note || remoteUser.note || ''),
+            adminUpdatedAt: useRemoteAdminFields
+              ? remoteUser.adminUpdatedAt
+              : localUser.adminUpdatedAt,
+            activeKey: useRemoteTelemetry
+              ? remoteUser.activeKey
+              : (localUser.activeKey || remoteUser.activeKey),
+            tier: useRemoteTelemetry ? remoteUser.tier : localUser.tier,
+            engineProvider: useRemoteTelemetry
+              ? remoteUser.engineProvider
+              : localUser.engineProvider,
+            extensionVersion: useRemoteTelemetry
+              ? remoteUser.extensionVersion
+              : localUser.extensionVersion,
+            userAgent: localUser.userAgent || remoteUser.userAgent || '',
+            firstSeenAt:
+              localUser.firstSeenAt && remoteUser.firstSeenAt
+                ? localUser.firstSeenAt < remoteUser.firstSeenAt
+                  ? localUser.firstSeenAt
+                  : remoteUser.firstSeenAt
+                : localUser.firstSeenAt || remoteUser.firstSeenAt,
+            lastSeenAt: useRemoteTelemetry ? remoteUser.lastSeenAt : localUser.lastSeenAt,
+            moveCount: Math.max(localUser.moveCount || 0, remoteUser.moveCount || 0),
+            movesRemain: useRemoteTelemetry ? remoteUser.movesRemain : localUser.movesRemain,
+          });
+        }
+      }
+    }
+    store.users = Array.from(userMap.values()).sort((a, b) =>
+      b.lastSeenAt.localeCompare(a.lastSeenAt)
+    );
+
+    await persistStoreUnlocked(store);
+    return cloneStore(store);
   });
 }

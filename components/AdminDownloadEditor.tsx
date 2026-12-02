@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from 'react';
 import { ArrowDownToLine, ArrowUpRight, Check, ExternalLink, Save } from 'lucide-react';
+import { upsertDownloadConfigInFirestore } from '@/lib/firestore-sync';
 import type { DownloadConfig } from '@/lib/store';
 
 const ADMIN_HEADERS = {
@@ -9,7 +10,13 @@ const ADMIN_HEADERS = {
   'X-Requested-With': 'MujahiAdmin',
 };
 
-export default function AdminDownloadEditor({ onUnauthorized }: { onUnauthorized: () => void }) {
+export default function AdminDownloadEditor({
+  onUnauthorized,
+  cloudConnected = false,
+}: {
+  onUnauthorized: () => void;
+  cloudConnected?: boolean;
+}) {
   const [url, setUrl] = useState('');
   const [label, setLabel] = useState('Download Mujahi Chess');
   const [version, setVersion] = useState('v2.1.0');
@@ -75,6 +82,9 @@ export default function AdminDownloadEditor({ onUnauthorized }: { onUnauthorized
       }
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Unable to save download config');
+      if (cloudConnected) {
+        await upsertDownloadConfigInFirestore(data);
+      }
       setUrl(data.url || '');
       setLabel(data.label || 'Download Mujahi Chess');
       setVersion(data.version || 'v2.1.0');

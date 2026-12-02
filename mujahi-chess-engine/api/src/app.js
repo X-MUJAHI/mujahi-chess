@@ -48,7 +48,13 @@ function createApp({ config, engineManager, requestQueue }) {
         return callback(err);
       },
       methods: ['GET', 'POST', 'OPTIONS'],
-      allowedHeaders: ['Content-Type', 'X-Client-Session-Id', 'X-License-Key', 'Authorization'],
+      allowedHeaders: [
+        'Content-Type',
+        'X-Client-Session-Id',
+        'X-License-Key',
+        'X-Install-Id',
+        'Authorization',
+      ],
       exposedHeaders: ['X-Moves-Remaining'],
       maxAge: 600,
     })

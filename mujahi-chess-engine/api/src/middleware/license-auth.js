@@ -6,6 +6,8 @@ const FEN_DEDUP_TTL_MS = 60_000;
 const MAX_LICENSE_CACHE_ENTRIES = 1000;
 const MAX_FEN_DEDUP_ENTRIES = 2000;
 
+const INSTALL_ID_REGEX = /^[a-zA-Z0-9_-]{8,64}$/;
+
 function isValidKeyFormat(key) {
   return key === MASTER_UNLIMITED_KEY || KEY_REGEX.test(key);
 }
@@ -20,6 +22,13 @@ function extractLicenseKey(req) {
     return authHeader.replace(/^Bearer\s+/i, '').trim().toUpperCase();
   }
   return '';
+}
+
+function extractInstallId(req) {
+  const raw = req.get('x-install-id');
+  if (!raw) return '';
+  const clean = String(raw).trim();
+  return INSTALL_ID_REGEX.test(clean) ? clean : '';
 }
 
 function sendAuthError(res, status, code, message, extra = {}) {
@@ -122,10 +131,32 @@ function createLicenseMiddleware(config) {
   const licenseCache = new Map();
   const fenDedupCache = new Map();
   const inFlightWarmups = new Map();
+  const blockedUsersCache = new Map();
+  const userCheckTimestamps = new Map();
 
   function getCacheTtlMs() {
     const val = Number(config.auth?.cacheTtlMs);
     return Number.isFinite(val) && val >= 0 ? val : 300_000;
+  }
+
+  function isBlockedUser(installId, nowMs) {
+    if (!installId) return false;
+    const exp = blockedUsersCache.get(installId);
+    if (!exp) return false;
+    if (exp <= nowMs) {
+      blockedUsersCache.delete(installId);
+      return false;
+    }
+    return true;
+  }
+
+  function recordUserAccessResult(installId, result) {
+    if (!installId || !result) return;
+    if (!result.authorized && result.code === 'ACCESS_DISABLED') {
+      blockedUsersCache.set(installId, Date.now() + 120_000);
+    } else if (result.authorized) {
+      blockedUsersCache.delete(installId);
+    }
   }
 
   function cacheAuthorizedKey(key, authResult, nowMs) {
@@ -172,6 +203,7 @@ function createLicenseMiddleware(config) {
     Promise.resolve(callKeyServerAuthorize(config.auth, payload))
       .then((result) => {
         if (!result) return;
+        recordUserAccessResult(payload.installId, result);
         const entry = licenseCache.get(key);
         if (!entry) return;
         if (!result.authorized) {
@@ -199,20 +231,23 @@ function createLicenseMiddleware(config) {
       });
   }
 
-  function triggerBackgroundRefresh(key) {
-    if (inFlightWarmups.has(key)) return;
+  function triggerBackgroundRefresh(key, installId = '') {
+    const mapKey = installId ? `${key}|${installId}` : key;
+    if (inFlightWarmups.has(mapKey)) return;
     const job = Promise.resolve(
       callKeyServerAuthorize(config.auth, {
         key,
         charge: false,
+        ...(installId ? { installId } : {}),
       })
     )
       .then((result) => {
         if (!result) return;
+        recordUserAccessResult(installId, result);
         const nowMs = Date.now();
         if (!result.authorized) {
           const entry = licenseCache.get(key);
-          if (entry) {
+          if (entry && result.code !== 'ACCESS_DISABLED') {
             if (result.code === 'INVALID_KEY') entry.revoked = true;
             if (result.code === 'MOVES_EXHAUSTED') entry.movesRemain = 0;
           }
@@ -222,11 +257,11 @@ function createLicenseMiddleware(config) {
       })
       .catch(() => {})
       .finally(() => {
-        if (inFlightWarmups.get(key) === job) {
-          inFlightWarmups.delete(key);
+        if (inFlightWarmups.get(mapKey) === job) {
+          inFlightWarmups.delete(mapKey);
         }
       });
-    inFlightWarmups.set(key, job);
+    inFlightWarmups.set(mapKey, job);
   }
 
   function attachQuota(req, res, quotaObj) {
@@ -238,6 +273,17 @@ function createLicenseMiddleware(config) {
 
   function requireEngineLicense(feature = 'analyze') {
     return async (req, res, next) => {
+      const installId = extractInstallId(req);
+      const nowMs = Date.now();
+      if (isBlockedUser(installId, nowMs)) {
+        return sendAuthError(
+          res,
+          403,
+          'ACCESS_DISABLED',
+          'Extension access has been disabled by the administrator.'
+        );
+      }
+
       if (!config.auth?.requireLicenseKey) {
         return next();
       }
@@ -261,8 +307,15 @@ function createLicenseMiddleware(config) {
         );
       }
 
-      // 0ms fast-path for built-in master UNLIMITED key (zero network round-trip)
+      // 0ms fast-path for built-in master UNLIMITED key (zero blocking delay)
       if (key === MASTER_UNLIMITED_KEY) {
+        if (installId) {
+          const lastCheck = userCheckTimestamps.get(installId) || 0;
+          if (nowMs - lastCheck > 45_000) {
+            userCheckTimestamps.set(installId, nowMs);
+            syncBackgroundAuthorize(key, { key, charge: true, installId });
+          }
+        }
         attachQuota(req, res, {
           tier: 'premium',
           isPremium: true,
@@ -284,7 +337,6 @@ function createLicenseMiddleware(config) {
           ? Math.max(...requestedDepths)
           : undefined;
 
-      const nowMs = Date.now();
       const cacheTtlMs = getCacheTtlMs();
       const cached = cacheTtlMs > 0 ? licenseCache.get(key) : null;
 
@@ -333,13 +385,20 @@ function createLicenseMiddleware(config) {
               fen,
               requestedMaxDepth,
               feature,
+              ...(installId ? { installId } : {}),
             });
           } else if (nowMs > cached.staleAt) {
-            triggerBackgroundRefresh(key);
+            triggerBackgroundRefresh(key, installId);
+          }
+        } else if (installId) {
+          const lastCheck = userCheckTimestamps.get(installId) || 0;
+          if (nowMs > cached.staleAt || nowMs - lastCheck > 45_000) {
+            userCheckTimestamps.set(installId, nowMs);
+            triggerBackgroundRefresh(key, installId);
           }
         } else if (nowMs > cached.staleAt) {
           // Stale-while-revalidate in background for Premium keys (0ms blocking delay)
-          triggerBackgroundRefresh(key);
+          triggerBackgroundRefresh(key, installId);
         }
 
         attachQuota(req, res, buildEngineAuthPayload(cached, config));
@@ -353,7 +412,10 @@ function createLicenseMiddleware(config) {
           fen,
           requestedMaxDepth,
           feature,
+          ...(installId ? { installId } : {}),
         });
+
+        recordUserAccessResult(installId, authResult);
 
         if (!authResult.authorized) {
           const denyStatus = Number.isInteger(authResult.status) ? authResult.status : 403;
@@ -396,6 +458,17 @@ function createLicenseMiddleware(config) {
   }
 
   async function warmEngineLicense(req, res) {
+    const installId = extractInstallId(req);
+    const nowMs = Date.now();
+    if (isBlockedUser(installId, nowMs)) {
+      return sendAuthError(
+        res,
+        403,
+        'ACCESS_DISABLED',
+        'Extension access has been disabled by the administrator.'
+      );
+    }
+
     if (!config.auth?.requireLicenseKey) {
       return res.json({ success: true, warmed: true, required: false });
     }
@@ -430,7 +503,6 @@ function createLicenseMiddleware(config) {
     }
 
     const force = Boolean(req.body?.force || req.query?.force === '1');
-    const nowMs = Date.now();
     const existing = licenseCache.get(key);
     if (!force && existing && !existing.revoked && existing.expiresAt > nowMs) {
       return res.json({
@@ -441,25 +513,30 @@ function createLicenseMiddleware(config) {
       });
     }
 
-    let checkPromise = inFlightWarmups.get(key);
+    const mapKey = installId ? `${key}|${installId}` : key;
+    let checkPromise = inFlightWarmups.get(mapKey);
     if (!checkPromise || force) {
       checkPromise = Promise.resolve(
         callKeyServerAuthorize(config.auth, {
           key,
           charge: false,
+          ...(installId ? { installId } : {}),
         })
       ).finally(() => {
-        if (inFlightWarmups.get(key) === checkPromise) {
-          inFlightWarmups.delete(key);
+        if (inFlightWarmups.get(mapKey) === checkPromise) {
+          inFlightWarmups.delete(mapKey);
         }
       });
-      inFlightWarmups.set(key, checkPromise);
+      inFlightWarmups.set(mapKey, checkPromise);
     }
 
     try {
       const authResult = await checkPromise;
+      recordUserAccessResult(installId, authResult);
       if (!authResult.authorized) {
-        licenseCache.delete(key);
+        if (authResult.code !== 'ACCESS_DISABLED') {
+          licenseCache.delete(key);
+        }
         const denyStatus = Number.isInteger(authResult.status) ? authResult.status : 403;
         return sendAuthError(
           res,

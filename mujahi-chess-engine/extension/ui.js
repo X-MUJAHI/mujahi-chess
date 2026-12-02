@@ -66,11 +66,14 @@ const _savedSuperPvPliesRaw = Number.parseInt(localStorage.getItem('ch_super_pv_
 const _savedSuperPvPlies = Number.isFinite(_savedSuperPvPliesRaw) ? Math.max(2, Math.min(5, _savedSuperPvPliesRaw)) : 3;
 const _savedSuperHudCorner = localStorage.getItem('ch_super_hud_corner') === 'bottom-left' ? 'bottom-left' : 'top-left';
 const _savedSuperHudCompact = localStorage.getItem('ch_super_hud_compact') === 'true';
+const _savedStreamerProof = localStorage.getItem('ch_streamer_proof') === 'true';
 
 window.chessHelper = {
     masterToggle: true,
     autoPlay: false,
     useEngine: true,
+    accessBlocked: localStorage.getItem('ch_access_blocked') === 'true',
+    streamerProof: _savedStreamerProof,
     engineProvider: _savedEngineProvider,
     superModeEnabled: localStorage.getItem('ch_supermode_enabled') === 'true',
     superModeFeatures: { ..._savedSuperModeFeatures },
@@ -95,41 +98,898 @@ window.chessHelper = {
         d10: { depth: _savedD10, show: _savedShowD10, color: '#2dd4bf' },
         d5:  { depth: _savedD5,  show: _savedShowD5,  color: '#38bdf8' },
     },
-    debug: true
+    debug: false
 };
 
 function log(msg) { if (window.chessHelper.debug) console.log(`[ChessHelper] ${msg}`); }
 window.chessHelperLog = log;
 
+// --- ENCAPSULATED SHADOW STYLES ---
+const UI_SHADOW_CSS = `
+:host {
+  all: initial;
+  --ch-accent-color: #81b64c;
+  --ch-accent-hover: #a3d160;
+  --ch-bg-glass: rgba(20, 20, 23, 0.75);
+  --ch-border-glass: rgba(255, 255, 255, 0.1);
+  --ch-text-primary: #ffffff;
+  --ch-text-secondary: #a1a1aa;
+  --ch-radius-lg: 20px;
+  --ch-radius-md: 12px;
+  --ch-radius-sm: 8px;
+  --ch-shadow-lg: 0 10px 40px -10px rgba(0, 0, 0, 0.5);
+  --ch-shadow-sm: 0 4px 12px -2px rgba(0, 0, 0, 0.3);
+  --ch-font: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  --ch-transition: all 0.3s cubic-bezier(0.25, 0.8, 0.25, 1);
+  --ch-spring: cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+
+#chess-helper-root {
+  position: fixed;
+  top: 0;
+  left: 0;
+  width: 100vw;
+  height: 100vh;
+  pointer-events: none;
+  z-index: 99999;
+  font-family: var(--ch-font);
+}
+
+#chess-helper-bubble {
+  position: fixed;
+  width: 52px;
+  height: 52px;
+  background: var(--ch-bg-glass);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+  border: 1px solid var(--ch-border-glass);
+  border-radius: 50%;
+  box-shadow: var(--ch-shadow-lg);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: grab;
+  color: var(--ch-text-primary);
+  pointer-events: auto;
+  transition: transform 0.2s var(--ch-spring), box-shadow 0.2s ease;
+  z-index: 100000;
+  user-select: none;
+}
+
+#chess-helper-bubble:hover {
+  transform: scale(1.1);
+  box-shadow: 0 12px 30px rgba(129, 182, 76, 0.3);
+  border-color: rgba(255, 255, 255, 0.3);
+}
+
+#chess-helper-bubble:active {
+  cursor: grabbing;
+  transform: scale(0.92);
+}
+
+#chess-helper-bubble svg {
+  width: 26px;
+  height: 26px;
+  fill: currentColor;
+  pointer-events: none;
+}
+
+#chess-helper-panel {
+  position: fixed;
+  width: 280px;
+  background: rgba(18, 18, 20, 0.85);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  border: 1px solid var(--ch-border-glass);
+  border-radius: var(--ch-radius-lg);
+  padding: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  box-shadow: 0 20px 60px rgba(0, 0, 0, 0.6);
+  pointer-events: auto;
+  opacity: 0;
+  transform: scale(0.9);
+  transition: opacity 0.2s ease, transform 0.2s ease, visibility 0s linear 0.2s;
+  visibility: hidden;
+  content-visibility: auto;
+  max-height: calc(100vh - 20px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  pointer-events: none;
+  transform-origin: center center;
+}
+
+#chess-helper-panel.visible {
+  visibility: visible;
+  transition-delay: 0s;
+  opacity: 1;
+  transform: scale(1);
+  pointer-events: auto;
+}
+
+.ch-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 4px;
+}
+
+.ch-title {
+  font-size: 16px;
+  font-weight: 700;
+  color: var(--ch-text-primary);
+  letter-spacing: -0.02em;
+}
+
+.ch-subtitle {
+  font-size: 11px;
+  color: var(--ch-text-secondary);
+  font-weight: 500;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.ch-indicator {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background-color: #555;
+  transition: background-color 0.3s ease;
+}
+
+.ch-indicator.white {
+  background-color: #fff;
+  box-shadow: 0 0 8px #fff;
+}
+
+.ch-indicator.black {
+  background-color: #000;
+  border: 1px solid #444;
+}
+
+.ch-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+
+.ch-label {
+  font-size: 13px;
+  color: var(--ch-text-primary);
+  font-weight: 500;
+}
+
+.ch-switch {
+  position: relative;
+  display: inline-block;
+  width: 44px;
+  height: 24px;
+}
+
+.ch-switch input {
+  opacity: 0;
+  width: 0;
+  height: 0;
+}
+
+.ch-slider {
+  position: absolute;
+  cursor: pointer;
+  top: 0;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  background-color: rgba(255, 255, 255, 0.1);
+  transition: .3s;
+  border-radius: 24px;
+}
+
+.ch-slider:before {
+  position: absolute;
+  content: "";
+  height: 18px;
+  width: 18px;
+  left: 3px;
+  bottom: 3px;
+  background-color: #e4e4e7;
+  transition: .3s cubic-bezier(0.175, 0.885, 0.32, 1.275);
+  border-radius: 50%;
+}
+
+input:checked+.ch-slider {
+  background-color: var(--ch-accent-color);
+}
+
+input:checked+.ch-slider:before {
+  transform: translateX(20px);
+  background: #fff;
+}
+
+.ch-btn-group {
+  display: flex;
+  gap: 8px;
+}
+
+.ch-btn {
+  flex: 1;
+  padding: 12px;
+  border-radius: var(--ch-radius-md);
+  border: 1px solid rgba(255, 255, 255, 0.05);
+  background: rgba(255, 255, 255, 0.05);
+  color: var(--ch-text-primary);
+  font-family: var(--ch-font);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: var(--ch-transition);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  position: relative;
+  overflow: hidden;
+}
+
+.ch-btn:hover {
+  background: rgba(255, 255, 255, 0.1);
+  transform: translateY(-2px);
+}
+
+.ch-btn:active {
+  transform: translateY(0);
+}
+
+.ch-btn-primary {
+  background: var(--ch-accent-color);
+  color: #121212;
+  border: none;
+  box-shadow: 0 4px 15px rgba(129, 182, 76, 0.4);
+}
+
+.ch-btn-primary:hover {
+  background: var(--ch-accent-hover);
+  box-shadow: 0 6px 20px rgba(129, 182, 76, 0.6);
+}
+
+.ch-icon {
+  font-size: 16px;
+}
+
+.ch-blocked-banner {
+  display: none;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  border-radius: 12px;
+  border: 1px solid rgba(248, 113, 113, 0.4);
+  background: rgba(127, 29, 29, 0.35);
+  color: #fecaca;
+  font-size: 12px;
+  line-height: 1.45;
+}
+.ch-blocked-banner.visible { display: flex; }
+.ch-blocked-banner strong { color: #fca5a5; font-size: 13px; }
+.ch-blocked-id-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  background: rgba(0, 0, 0, 0.35);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+}
+.ch-blocked-id-row code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 10px;
+  color: #f4f4f5;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ch-blocked-copy-btn {
+  padding: 3px 8px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  background: rgba(255, 255, 255, 0.1);
+  color: #fff;
+  font-size: 10px;
+  font-weight: 600;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.ch-expandable {
+  display: none;
+  flex-direction: column;
+  gap: 10px;
+  background: rgba(0, 0, 0, 0.2);
+  padding: 12px;
+  border-radius: var(--ch-radius-md);
+  margin-bottom: 12px;
+  border: 1px solid rgba(255, 255, 255, 0.05);
+}
+
+.ch-expandable.open {
+  display: flex;
+}
+
+.ch-input {
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  color: white;
+  padding: 8px 12px;
+  border-radius: 6px;
+  font-family: var(--ch-font);
+  font-size: 12px;
+  width: 100%;
+  box-sizing: border-box;
+}
+
+.ch-input:focus {
+  outline: none;
+  border-color: var(--ch-accent-color);
+}
+
+.ch-input[type="number"]::-webkit-inner-spin-button,
+.ch-input[type="number"]::-webkit-outer-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+.ch-input[type="number"] { -moz-appearance: textfield; }
+
+.ch-btn-secondary {
+  background: transparent;
+  color: var(--ch-text-primary);
+  border: 1px solid var(--ch-border-glass);
+}
+
+.ch-btn-secondary:hover {
+  background: rgba(255, 255, 255, 0.1);
+}
+
+.ch-modal-overlay {
+  position: fixed;
+  top: 0; left: 0; width: 100vw; height: 100vh;
+  background: rgba(0, 0, 0, 0.6);
+  backdrop-filter: blur(4px);
+  -webkit-backdrop-filter: blur(4px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 999999;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.2s ease;
+}
+
+.ch-modal-overlay.visible {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.ch-modal-box {
+  background: rgba(20, 20, 23, 0.95);
+  border: 1px solid var(--ch-border-glass);
+  border-radius: var(--ch-radius-lg);
+  padding: 24px;
+  width: 300px;
+  box-shadow: 0 20px 60px rgba(0, 0, 0, 0.8);
+  transform: scale(0.9);
+  transition: transform 0.3s var(--ch-spring);
+  position: relative;
+}
+
+.ch-modal-overlay.visible .ch-modal-box {
+  transform: scale(1);
+}
+
+.ch-modal-close {
+  position: absolute;
+  top: 12px; right: 12px;
+  background: none; border: none;
+  color: var(--ch-text-secondary);
+  font-size: 16px; font-weight: bold;
+  cursor: pointer;
+  padding: 4px 8px;
+  border-radius: 4px;
+}
+
+.ch-modal-close:hover {
+  background: rgba(255,255,255,0.1);
+  color: white;
+}
+
+.ch-info-btn {
+  background: rgba(255,255,255,0.1);
+  border: none;
+  color: var(--ch-text-secondary);
+  border-radius: 50%;
+  width: 18px; height: 18px;
+  font-size: 11px; font-weight: bold;
+  display: inline-flex; align-items: center; justify-content: center;
+  cursor: pointer;
+  margin-left: 6px;
+}
+.ch-info-btn:hover { background: rgba(255,255,255,0.2); color: white; }
+
+@media (prefers-reduced-motion: reduce) {
+  #chess-helper-root * { animation: none !important; transition-duration: 0.01ms !important; }
+}
+@media (max-width: 700px) {
+  #chess-helper-bubble, #chess-helper-panel { backdrop-filter: blur(4px); -webkit-backdrop-filter: blur(4px); }
+}
+
+.ch-supermode-controls { margin: -4px 0 12px; }
+.ch-supermode-toolbar { display:flex; align-items:center; justify-content:space-between; gap:10px; padding:8px 10px; border:1px solid rgba(130,174,245,.24); border-radius:10px; background:rgba(90,130,210,.08); }
+.ch-supermode-toolbar span { display:flex; flex-direction:column; gap:2px; min-width:0; }
+.ch-supermode-toolbar strong { color:#dbeafe; font-size:11px; font-weight:700; }
+.ch-supermode-toolbar small { color:var(--ch-text-secondary); font-size:9px; }
+.ch-supermode-settings-btn { width:30px; height:30px; border-radius:8px; border:1px solid rgba(255,255,255,.12); background:rgba(255,255,255,.07); color:#dbeafe; font-size:17px; cursor:pointer; }
+
+.ch-super-settings-overlay { position:fixed; inset:0; z-index:100020; display:flex; align-items:flex-end; justify-content:center; padding:12px; background:rgba(0,0,0,.55); opacity:0; visibility:hidden; pointer-events:none; transition:opacity .16s ease, visibility .16s ease; }
+.ch-super-settings-overlay.visible { opacity:1; visibility:visible; pointer-events:auto; }
+.ch-super-settings-sheet { width:min(390px,100%); max-height:min(78vh,660px); overflow:auto; padding:14px; border:1px solid rgba(255,255,255,.14); border-radius:18px; background:#17191f; box-shadow:0 14px 44px rgba(0,0,0,.48); color:var(--ch-text-primary); }
+.ch-super-settings-head { display:flex; align-items:center; justify-content:space-between; gap:12px; margin-bottom:13px; }
+.ch-super-settings-head div { display:flex; flex-direction:column; gap:3px; }
+.ch-super-settings-head strong { font-size:14px; }
+.ch-super-settings-head small { font-size:10px; color:var(--ch-text-secondary); }
+.ch-super-settings-head button { border:0; background:rgba(255,255,255,.08); color:white; border-radius:8px; width:30px; height:30px; font-size:15px; cursor:pointer; }
+.ch-super-settings-group { margin:10px 0 13px; }
+.ch-super-settings-group-title { color:#9dbcf0; font-size:9px; font-weight:800; letter-spacing:.08em; text-transform:uppercase; margin-bottom:7px; }
+.ch-super-settings-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:6px; }
+.ch-super-feature-chip { min-width:0; display:flex; align-items:center; gap:7px; padding:8px 8px; border:1px solid rgba(255,255,255,.09); border-radius:9px; background:rgba(255,255,255,.035); color:#e5e7eb; font-size:10px; cursor:pointer; }
+.ch-super-feature-chip input { width:14px; height:14px; margin:0; accent-color:#82aef5; flex:0 0 auto; }
+
+.ch-super-options-group { padding-top:10px; border-top:1px solid rgba(255,255,255,.09); display:flex; flex-direction:column; gap:6px; }
+.ch-super-settings-actions { display:flex; gap:8px; margin-top:8px; }
+.ch-super-settings-actions .ch-btn { padding:9px 10px; font-size:11px; border-radius:10px; }
+#ch-supermode-clear { flex:0 0 auto; color:#fca5a5; border-color:rgba(248,113,113,.28); }
+#ch-supermode-clear:hover { background:rgba(248,113,113,.12); }
+
+.ch-engine-provider-option { display:flex; align-items:flex-start; gap:10px; padding:10px; margin:7px 0; border:1px solid rgba(255,255,255,.10); border-radius:11px; background:rgba(255,255,255,.035); cursor:pointer; }
+.ch-engine-provider-option input { margin:3px 0 0; accent-color:var(--ch-accent-color); flex-shrink:0; }
+.ch-engine-provider-option span { display:flex; flex-direction:column; gap:4px; min-width:0; }
+.ch-engine-provider-option strong { color:var(--ch-text-primary); font-size:12px; }
+.ch-engine-provider-option small { color:var(--ch-text-secondary); font-size:10px; line-height:1.45; }
+.ch-engine-provider-note { margin:10px 2px 2px; color:var(--ch-text-secondary); font-size:10px; line-height:1.5; }
+.ch-engine-provider-note code { color:#9dbcf0; font-size:10px; }
+
+.ch-autoplay-source-group { padding-top:10px; border-top:1px solid rgba(255,255,255,.09); }
+.ch-autoplay-source-field { display:flex; align-items:center; justify-content:space-between; gap:10px; padding:9px 10px; border:1px solid rgba(130,174,245,.18); border-radius:10px; background:rgba(90,130,210,.07); color:var(--ch-text-primary); font-size:11px; }
+.ch-autoplay-source-select { max-width:62%; min-width:0; padding:6px 8px; border:1px solid rgba(255,255,255,.13); border-radius:7px; outline:none; background:#20232b; color:#f8fafc; font:600 10px/1.35 var(--ch-font); }
+.ch-autoplay-source-select option { background:#20232b; color:#f8fafc; }
+.ch-autoplay-source-note { margin:7px 2px 0; color:var(--ch-text-secondary); font-size:9px; line-height:1.4; }
+
+.ch-autoplay-timing-group { padding-top:10px; border-top:1px solid rgba(255,255,255,.09); }
+.ch-autoplay-randomizer-toggle { display:flex; align-items:center; gap:9px; padding:9px 10px; border:1px solid rgba(130,174,245,.18); border-radius:10px; background:rgba(90,130,210,.07); cursor:pointer; }
+.ch-autoplay-randomizer-toggle input { width:15px; height:15px; margin:0; accent-color:#82aef5; flex:0 0 auto; }
+.ch-autoplay-randomizer-toggle span { display:flex; flex-direction:column; gap:3px; min-width:0; }
+.ch-autoplay-randomizer-toggle strong { color:var(--ch-text-primary); font-size:11px; font-weight:700; }
+.ch-autoplay-randomizer-toggle small { color:var(--ch-text-secondary); font-size:9px; line-height:1.35; }
+.ch-autoplay-delay-fields { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px; margin-top:8px; }
+.ch-autoplay-delay-fields[data-disabled="true"] { opacity:.72; }
+.ch-autoplay-delay-field { display:flex; flex-direction:column; gap:5px; color:var(--ch-text-secondary); font-size:10px; }
+.ch-autoplay-delay-input-wrap { display:flex; align-items:center; gap:6px; padding:5px 7px; border:1px solid rgba(255,255,255,.11); border-radius:8px; background:rgba(255,255,255,.045); }
+.ch-autoplay-delay-input-wrap input { min-width:0; width:100%; padding:0; border:0; outline:0; background:transparent; color:var(--ch-text-primary); font:600 12px/1.3 var(--ch-font); }
+.ch-autoplay-delay-input-wrap input::-webkit-inner-spin-button,.ch-autoplay-delay-input-wrap input::-webkit-outer-spin-button { opacity:.6; }
+.ch-autoplay-delay-input-wrap small { color:var(--ch-text-secondary); font-size:9px; }
+.ch-autoplay-delay-note { margin:7px 2px 0; color:var(--ch-text-secondary); font-size:9px; line-height:1.4; }
+.ch-autoplay-delay-note.is-error { color:#fca5a5; }
+
+.ch-soft-mistakes-card {
+  margin: -4px 0 12px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid rgba(245, 158, 11, 0.24);
+  background: rgba(245, 158, 11, 0.06);
+}
+.ch-soft-mistakes-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+  color: var(--ch-text-secondary);
+  font-size: 10px;
+}
+.ch-soft-mistakes-head strong {
+  color: #fde68a;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.ch-soft-mistakes-head strong span {
+  color: var(--ch-text-secondary);
+  font-size: 9px;
+  font-weight: 600;
+  letter-spacing: 0;
+  text-transform: none;
+}
+.ch-soft-mistakes-find-btn {
+  padding: 3px 9px;
+  border: 1px solid rgba(245, 158, 11, 0.45);
+  border-radius: 6px;
+  background: rgba(245, 158, 11, 0.16);
+  color: #fef3c7;
+  font: 700 10px/1.2 var(--ch-font);
+  cursor: pointer;
+  transition: background 0.15s ease, transform 0.15s ease;
+}
+.ch-soft-mistakes-find-btn:hover:not(:disabled) {
+  background: rgba(245, 158, 11, 0.28);
+}
+.ch-soft-mistakes-find-btn:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+.ch-soft-mistakes-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.ch-soft-mistake-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 7px;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(245, 158, 11, 0.22);
+  color: var(--ch-text-primary);
+  font: 600 10px/1.25 var(--ch-font);
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+.ch-soft-mistake-chip:hover {
+  background: rgba(245, 158, 11, 0.16);
+  border-color: rgba(245, 158, 11, 0.5);
+}
+.ch-soft-mistake-chip.is-active {
+  background: rgba(245, 158, 11, 0.24);
+  border-color: #f59e0b;
+}
+.ch-soft-mistake-chip strong {
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.01em;
+}
+.ch-soft-mistake-chip .ch-sm-drop {
+  color: #fbbf24;
+  font-size: 9px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+.ch-soft-mistake-chip .ch-sm-eval {
+  color: var(--ch-text-secondary);
+  font-size: 9px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.ch-soft-mistakes-status {
+  color: var(--ch-text-secondary);
+  font-size: 10px;
+  line-height: 1.35;
+}
+.ch-soft-mistakes-settings-options[data-disabled="true"] {
+  opacity: 0.45;
+  pointer-events: none;
+}
+
+.ch-soft-mistakes-dock {
+  position: fixed;
+  top: 8px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 100001;
+  pointer-events: auto;
+  max-width: calc(100vw - 16px);
+}
+.ch-sm-dock-bar {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 6px;
+  padding: 5px 8px;
+  border-radius: 9px;
+  border: 1px solid rgba(245, 158, 11, 0.38);
+  background: rgba(16, 17, 21, 0.9);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45);
+}
+.ch-sm-dock-range {
+  color: var(--ch-text-secondary);
+  font-size: 9px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.ch-sm-dock-list:empty {
+  display: none;
+}
+.ch-sm-dock-list {
+  flex-wrap: wrap;
+  align-items: center;
+}
+.ch-sm-dock-close {
+  background: none;
+  border: 0;
+  color: var(--ch-text-secondary);
+  font: 700 11px/1 var(--ch-font);
+  padding: 2px 4px;
+  cursor: pointer;
+  border-radius: 4px;
+}
+.ch-sm-dock-close:hover {
+  color: var(--ch-text-primary);
+  background: rgba(255, 255, 255, 0.08);
+}
+`;
+
+const BOARD_SHADOW_CSS = `
+:host {
+  all: initial;
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: 1004;
+  overflow: visible;
+  display: block;
+}
+.ch-board-overlay-inner {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  overflow: visible;
+}
+.ch-arrows-layer {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  overflow: visible;
+  z-index: 1000;
+}
+.ch-highlight {
+  position: absolute;
+  width: 12.5%;
+  height: 12.5%;
+  pointer-events: none;
+  z-index: 990;
+  opacity: 0.6;
+}
+.ch-arrow-svg {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: 1000;
+  filter: none;
+}
+.ch-arrow-line {
+  stroke-width: 1.5;
+  stroke-dasharray: 6 4;
+  stroke-linecap: round;
+}
+@keyframes dash {
+  to { stroke-dashoffset: -10; }
+}
+.ch-arrow-svg-d5  { z-index: 1000; }
+.ch-arrow-svg-d10 { z-index: 1001; }
+.ch-arrow-svg-d15 { z-index: 1002; }
+.ch-arrow-svg-database { z-index: 999; }
+.ch-arrow-svg-softMistake { z-index: 998; }
+
+.ch-board-overlay-inner.tab-hidden .ch-arrow-line { animation-play-state: paused !important; }
+@media (prefers-reduced-motion: reduce) {
+  .ch-arrow-line { animation: none !important; }
+}
+
+.ch-super-board-overlay { position:absolute; inset:0; width:100%; height:100%; z-index:1004; pointer-events:none; overflow:visible; }
+.ch-sm-board-cell { position:absolute; width:12.5%; height:12.5%; pointer-events:none; box-sizing:border-box; }
+.ch-sm-square-mark { position:absolute; top:3px; right:3px; width:19px; height:19px; display:flex; align-items:center; justify-content:center; border-radius:50%; color:#fff; font:800 12px/1 system-ui,sans-serif; background:#d94848; border:1px solid rgba(255,255,255,.8); box-shadow:0 1px 4px rgba(0,0,0,.4); }
+.ch-sm-board-cell.is-attacked .ch-sm-square-mark { background:#d88b24; }
+.ch-sm-board-cell.is-center { border:2px solid rgba(80,180,255,.8); background:rgba(80,180,255,.08); }
+.ch-sm-board-cell.is-blunder-from { border:2px dashed rgba(248,75,75,.9); background:rgba(248,75,75,.10); }
+.ch-sm-board-cell.is-blunder-to { border:2px solid rgba(255,55,55,.95); background:rgba(255,55,55,.18); }
+.ch-sm-board-cell.is-blunder-to .ch-sm-square-mark { background:#e11d48; }
+
+.ch-sm-opponent-arrow { position:absolute; inset:0; width:100%; height:100%; overflow:visible; pointer-events:none; z-index:2; }
+.ch-sm-opponent-arrow line { stroke:#c084fc; stroke-width:1.35; stroke-linecap:round; opacity:.96; }
+
+.ch-sm-ponder-arrow { position:absolute; inset:0; width:100%; height:100%; overflow:visible; pointer-events:none; z-index:2; }
+.ch-sm-ponder-arrow line { stroke:#f59e0b; stroke-width:1.25; stroke-dasharray:2.4 2; stroke-linecap:round; opacity:.92; }
+
+.ch-sm-pv-svg { position:absolute; inset:0; width:100%; height:100%; overflow:visible; pointer-events:none; z-index:1; }
+.ch-sm-pv-svg line { stroke-width:0.95; stroke-dasharray:1.6 1.8; stroke-linecap:round; opacity:.82; }
+.ch-sm-pv-cell { z-index:2; }
+.ch-sm-pv-step {
+  position:absolute;
+  left:2px;
+  bottom:2px;
+  min-width:14px;
+  height:14px;
+  padding:0 3px;
+  display:inline-flex;
+  align-items:center;
+  justify-content:center;
+  border-radius:4px;
+  font:800 9px/1 system-ui,sans-serif;
+  color:#f8fafc;
+  background:rgba(15,23,42,.86);
+  border:1px solid rgba(56,189,248,.75);
+  box-shadow:0 1px 3px rgba(0,0,0,.45);
+}
+.ch-sm-pv-cell.is-opp-ply .ch-sm-pv-step { border-color:rgba(245,158,11,.8); color:#fef3c7; }
+
+.ch-sm-board-hud { position:absolute; left:5px; top:5px; max-width:calc(100% - 18px); display:flex; flex-wrap:wrap; align-items:flex-start; gap:4px; pointer-events:none; z-index:3; }
+.ch-sm-board-hud.is-bottom-left { top:auto; bottom:5px; align-items:flex-end; }
+.ch-sm-board-hud.is-compact { gap:3px; }
+.ch-sm-board-hud.is-compact .ch-sm-hud-item { padding:2px 5px; font-size:8px; border-radius:4px; }
+.ch-sm-board-hud.is-compact .ch-sm-hud-sparkline { padding:1px 4px; }
+
+.ch-sm-hud-item { max-width:100%; padding:3px 6px; border-radius:5px; background:rgba(12,16,23,.84); border:1px solid rgba(255,255,255,.16); color:#f3f4f6; font:700 9px/1.2 system-ui,sans-serif; text-shadow:0 1px 1px rgba(0,0,0,.4); overflow-wrap:anywhere; }
+.ch-sm-hud-item.is-positive { color:#c9f7d5; border-color:rgba(74,222,128,.55); }
+.ch-sm-hud-item.is-negative,.ch-sm-hud-item.is-warning,.ch-sm-hud-item.is-mate { color:#ffd2d2; border-color:rgba(248,113,113,.62); }
+.ch-sm-hud-item.is-muted { color:#d1d5db; }
+.ch-sm-hud-item.is-eval { color:#fff; background:rgba(20,30,48,.9); }
+.ch-sm-hud-item.is-eval-drop { color:#fde68a; border-color:rgba(245,158,11,.65); background:rgba(70,45,10,.88); }
+.ch-sm-hud-item.is-opponent-best { color:#f3e8ff; border-color:rgba(192,132,252,.7); background:rgba(55,28,78,.9); }
+.ch-sm-hud-item.is-ponder { color:#fef3c7; border-color:rgba(245,158,11,.65); background:rgba(68,42,10,.88); }
+.ch-sm-hud-item.is-pv { color:#e0f2fe; border-color:rgba(56,189,248,.58); background:rgba(12,44,68,.88); font-variant-numeric:tabular-nums; }
+.ch-sm-hud-item.is-consensus-locked { color:#dcfce7; border-color:rgba(74,222,128,.62); background:rgba(16,52,32,.88); }
+.ch-sm-hud-item.is-telemetry { color:#cbd5e1; border-color:rgba(148,163,184,.42); background:rgba(15,23,42,.88); font-variant-numeric:tabular-nums; }
+.ch-sm-hud-item.is-lookup { color:#d5e7ff; border-color:rgba(96,165,250,.5); }
+.ch-sm-hud-item.is-review { max-width:240px; white-space:normal; }
+.ch-sm-hud-sparkline { padding:2px 5px; display:inline-flex; align-items:center; background:rgba(15,23,42,.88); border-color:rgba(148,163,184,.4); }
+.ch-sm-hud-sparkline svg { display:block; }
+
+.ch-sm-eval-track { position:absolute; right:3px; top:3px; bottom:3px; width:5px; overflow:hidden; border-radius:5px; background:#202633; border:1px solid rgba(255,255,255,.4); }
+.ch-sm-eval-fill { position:absolute; left:0; right:0; bottom:0; background:#f4f4f4; border-radius:4px; }
+`;
+
+let uiHost = null;
+let uiShadow = null;
 let rootEl, bubbleEl, panelEl, modalOverlay;
 let uiAbortController = null;
 let drag = { active: false, currentX: 0, currentY: 0, initialX: 0, initialY: 0, xOffset: window.innerWidth - 80, yOffset: 80, velocityX: 0, velocityY: 0, lastTime: 0 };
+
+let boardOverlayHost = null;
+let boardOverlayShadow = null;
+let boardOverlayBoard = null;
+let boardOverlayInner = null;
+let boardArrowsLayer = null;
+let boardSuperLayer = null;
+
+function uiEl(id) {
+    return uiShadow ? uiShadow.getElementById(id) : null;
+}
+
+function uiQueryAll(selector) {
+    return uiShadow ? Array.from(uiShadow.querySelectorAll(selector)) : [];
+}
+
+function ensureBoardOverlay(board) {
+    if (!board) return null;
+    if (boardOverlayBoard !== board || !boardOverlayHost?.isConnected) {
+        if (boardOverlayHost?.isConnected) boardOverlayHost.remove();
+        if (getComputedStyle(board).position === 'static') board.style.position = 'relative';
+
+        boardOverlayHost = document.createElement('div');
+        boardOverlayHost.setAttribute('aria-hidden', 'true');
+        boardOverlayHost.style.cssText = 'all: initial; position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; z-index: 1004; overflow: visible;';
+
+        boardOverlayShadow = boardOverlayHost.attachShadow({ mode: 'closed' });
+        const styleEl = document.createElement('style');
+        styleEl.textContent = BOARD_SHADOW_CSS;
+
+        boardOverlayInner = document.createElement('div');
+        boardOverlayInner.className = `ch-board-overlay-inner${document.hidden ? ' tab-hidden' : ''}`;
+
+        boardArrowsLayer = document.createElement('div');
+        boardArrowsLayer.className = 'ch-arrows-layer';
+
+        boardSuperLayer = document.createElement('div');
+        boardSuperLayer.className = 'ch-super-board-overlay';
+
+        boardOverlayInner.appendChild(boardArrowsLayer);
+        boardOverlayInner.appendChild(boardSuperLayer);
+        boardOverlayShadow.appendChild(styleEl);
+        boardOverlayShadow.appendChild(boardOverlayInner);
+
+        board.appendChild(boardOverlayHost);
+        boardOverlayBoard = board;
+    }
+    return {
+        host: boardOverlayHost,
+        shadow: boardOverlayShadow,
+        inner: boardOverlayInner,
+        arrowsLayer: boardArrowsLayer,
+        superLayer: boardSuperLayer,
+    };
+}
+
+function applyAccessBlockedUI(blocked, installId = '', reason = '') {
+    if (window.chessHelper) window.chessHelper.accessBlocked = Boolean(blocked);
+    const banner = uiEl('ch-blocked-banner');
+    const controlsBody = uiEl('ch-controls-body');
+    const headerControls = uiEl('ch-header-controls');
+    const dock = uiEl('ch-soft-mistakes-dock');
+    const idCode = uiEl('ch-blocked-install-id');
+    const reasonText = uiEl('ch-blocked-reason');
+    if (idCode) {
+        idCode.textContent = installId || localStorage.getItem('ch_install_id') || 'pending';
+    }
+    if (reasonText) {
+        reasonText.textContent = reason || 'An administrator has disabled access for this extension installation.';
+    }
+    if (banner) {
+        banner.classList.toggle('visible', Boolean(blocked));
+    }
+    if (controlsBody) {
+        controlsBody.style.display = blocked ? 'none' : '';
+    }
+    if (headerControls) {
+        headerControls.style.display = blocked ? 'none' : 'flex';
+    }
+    if (dock && blocked) {
+        dock.style.display = 'none';
+    }
+    if (blocked) {
+        clearAllArrowsDomOnly();
+        if (boardSuperLayer) boardSuperLayer.replaceChildren();
+    }
+}
+
+window.chessHelperUi = {
+    getEl: uiEl,
+    queryAll: uiQueryAll,
+    isUiHost: (el) => Boolean(el && uiHost && (el === uiHost || uiHost.contains(el))),
+    isBoardOverlayHost: (el) => Boolean(el && boardOverlayHost && (el === boardOverlayHost || boardOverlayHost.contains(el))),
+    openGetMoves: () => {
+        uiEl('ch-expandable-section')?.classList.add('open');
+        openPanel();
+        updatePanelPosition();
+    },
+    setAccessBlocked: applyAccessBlockedUI,
+    getSuperModeLayer: (board) => ensureBoardOverlay(board)?.superLayer || null,
+    clearSuperModeLayer: () => { if (boardSuperLayer) boardSuperLayer.replaceChildren(); },
+    setTabHidden: (hidden) => { if (boardOverlayInner) boardOverlayInner.classList.toggle('tab-hidden', Boolean(hidden)); },
+};
 
 // --- INITIALIZATION ---
 function initUI() {
     if (uiAbortController) uiAbortController.abort();
     uiAbortController = new AbortController();
-    const oldRoot = document.getElementById('chess-helper-root');
-    if (oldRoot) oldRoot.remove();
+    if (uiHost?.isConnected) uiHost.remove();
+
+    uiHost = document.createElement('div');
+    uiHost.style.cssText = 'all: initial; position: fixed; top: 0; left: 0; width: 0; height: 0; overflow: visible; z-index: 2147483640; pointer-events: none;';
+    uiShadow = uiHost.attachShadow({ mode: 'closed' });
+
+    const shadowStyle = document.createElement('style');
+    shadowStyle.textContent = UI_SHADOW_CSS;
+    uiShadow.appendChild(shadowStyle);
 
     rootEl = document.createElement('div');
     rootEl.id = 'chess-helper-root';
 
     bubbleEl = document.createElement('div');
     bubbleEl.id = 'chess-helper-bubble';
-    const iconUrl = (typeof chrome !== 'undefined' && chrome.runtime?.getURL) ? chrome.runtime.getURL('images/xndroid.jpg') : 'images/xndroid.jpg';
-    const fallbackIconUrl = (typeof chrome !== 'undefined' && chrome.runtime?.getURL) ? chrome.runtime.getURL('images/icon.svg') : 'images/icon.svg';
-    const bubbleImg = document.createElement('img');
-    bubbleImg.src = iconUrl;
-    bubbleImg.alt = 'Chess Helper';
-    bubbleImg.loading = 'eager';
-    bubbleImg.decoding = 'async';
-    bubbleImg.draggable = false;
-    bubbleImg.style.cssText = 'width:100%; height:100%; pointer-events:none; display:block; border-radius: 50%; object-fit: cover;';
-    bubbleImg.addEventListener('error', () => {
-        if (bubbleImg.src !== fallbackIconUrl) bubbleImg.src = fallbackIconUrl;
-    }, { once: true });
-    bubbleEl.appendChild(bubbleImg);
+    bubbleEl.innerHTML = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19 22H5v-2h14v2M17.16 8.26A4.96 4.96 0 0 0 19 4.5C19 3.67 18.33 3 17.5 3h-1.8c-.43 0-.84.18-1.13.49L13.5 4.63A6.96 6.96 0 0 0 9.8 3.5c-2.6 0-4.92 1.44-6.11 3.75-.49.94-.69 2-.69 3.07 0 1.49.49 2.94 1.38 4.12l.82 1.06c.29.37.45.83.45 1.3V18h11v-2.18c0-1.18.35-2.34 1-3.32l.67-.99c.65-.97 1-2.1 1-3.25h-2.16Z"/></svg>`;
     updateBubbleTransform();
 
     panelEl = document.createElement('div');
@@ -146,7 +1006,7 @@ function initUI() {
     panelEl.innerHTML = `
         <div class="ch-header" style="display: flex; justify-content: space-between; align-items: center; width: 100%;">
             <div class="ch-title">Chess Assist <span style="font-size: 11px; font-weight: normal; color: var(--ch-text-secondary);">by Mujahi 💝</span></div>
-            <div style="display: flex; align-items: center; gap: 8px;">
+            <div id="ch-header-controls" style="display: flex; align-items: center; gap: 8px;">
                 <button id="ch-btn-force-refresh" style="background:none; border:none; color:var(--ch-text-secondary); cursor:pointer; padding: 2px; display:flex;" title="Force Engine Refresh">
                     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 21v-5h5"/></svg>
                 </button>
@@ -158,122 +1018,129 @@ function initUI() {
             </div>
         </div>
 
-        <div class="ch-row" style="margin-bottom: 12px; margin-top: 10px;">
-            <span class="ch-label">Auto-play move</span>
-            <label class="ch-switch">
-                <input type="checkbox" id="ch-toggle-autoplay">
-                <span class="ch-slider"></span>
-            </label>
-        </div>
-
-        <div class="ch-row" style="margin-bottom: 12px; gap: 10px; align-items: center;">
-            <span class="ch-label">Source</span>
-            <div style="display: flex; gap: 12px; align-items: center; justify-content: flex-end;">
-                <label style="display: inline-flex; align-items: center; gap: 6px; color: var(--ch-text-primary); font-size: 12px; cursor: pointer; user-select: none;">
-                    <input type="checkbox" id="ch-toggle-engine" style="margin: 0;">
-                    <span>Engine</span>
-                </label>
-                <label style="display: inline-flex; align-items: center; gap: 6px; color: var(--ch-text-primary); font-size: 12px; cursor: pointer; user-select: none;">
-                    <input type="checkbox" id="ch-supermode-toggle" style="margin: 0;">
-                    <span style="font-weight:700; color:#a5c7ff;">SuperMode</span>
-                </label>
+        <div id="ch-blocked-banner" class="ch-blocked-banner">
+            <strong>Access Disabled</strong>
+            <span id="ch-blocked-reason">An administrator has disabled access for this extension installation.</span>
+            <div class="ch-blocked-id-row">
+                <code id="ch-blocked-install-id">${localStorage.getItem('ch_install_id') || 'pending'}</code>
+                <button type="button" id="ch-btn-copy-install-id" class="ch-blocked-copy-btn">Copy ID</button>
             </div>
         </div>
 
-        <div id="ch-supermode-controls" class="ch-supermode-controls" style="display:none;">
-            <div class="ch-supermode-toolbar">
-                <span><strong>Live board overlays</strong><small>Insights appear on the chessboard</small></span>
-                <button type="button" id="ch-supermode-settings" class="ch-supermode-settings-btn" title="Configure SuperMode overlays" aria-label="Configure SuperMode overlays">⚙</button>
-            </div>
-        </div>
-
-        <!-- Arrows Section: replaces single depth slider -->
-        <div style="background:rgba(0,0,0,0.22); border-radius:12px; padding:10px 12px; border:1px solid rgba(255,255,255,0.06); margin-bottom:14px;">
-            <div style="font-size:10px; color:var(--ch-text-secondary); margin-bottom:8px; font-weight:600; letter-spacing:0.06em; text-transform:uppercase;">Arrows</div>
-
-            <!-- d15 row -->
-            <div class="ch-row" style="margin-bottom:7px;">
-                <div style="display:flex; align-items:center; gap:7px; flex:1;">
-                    <span style="width:9px; height:9px; border-radius:50%; flex-shrink:0; background:#4ade80; box-shadow:0 0 5px #4ade8088;"></span>
-                    <span style="font-size:11px; color:var(--ch-text-secondary); width:26px;">D</span>
-                    <input type="number" id="ch-depth-d15" min="1" max="20" value="${_savedD15}" class="ch-input" style="width:48px; padding:4px 6px; font-size:12px; text-align:center;">
-                </div>
-                <label class="ch-switch" style="transform:scale(0.72); transform-origin:right; margin:0; flex-shrink:0;">
-                    <input type="checkbox" id="ch-show-d15" ${_savedShowD15 ? 'checked' : ''}>
+        <div id="ch-controls-body">
+            <div class="ch-row" style="margin-bottom: 12px; margin-top: 10px;">
+                <span class="ch-label">Auto-play move</span>
+                <label class="ch-switch">
+                    <input type="checkbox" id="ch-toggle-autoplay">
                     <span class="ch-slider"></span>
                 </label>
             </div>
 
-            <!-- d10 row -->
-            <div class="ch-row" style="margin-bottom:7px;">
-                <div style="display:flex; align-items:center; gap:7px; flex:1;">
-                    <span style="width:9px; height:9px; border-radius:50%; flex-shrink:0; background:#2dd4bf; box-shadow:0 0 5px #2dd4bf88;"></span>
-                    <span style="font-size:11px; color:var(--ch-text-secondary); width:26px;">D</span>
-                    <input type="number" id="ch-depth-d10" min="1" max="20" value="${_savedD10}" class="ch-input" style="width:48px; padding:4px 6px; font-size:12px; text-align:center;">
+            <div class="ch-row" style="margin-bottom: 12px; gap: 10px; align-items: center;">
+                <span class="ch-label">Source</span>
+                <div style="display: flex; gap: 12px; align-items: center; justify-content: flex-end;">
+                    <label style="display: inline-flex; align-items: center; gap: 6px; color: var(--ch-text-primary); font-size: 12px; cursor: pointer; user-select: none;">
+                        <input type="checkbox" id="ch-toggle-engine" style="margin: 0;">
+                        <span>Engine</span>
+                    </label>
+                    <label style="display: inline-flex; align-items: center; gap: 6px; color: var(--ch-text-primary); font-size: 12px; cursor: pointer; user-select: none;">
+                        <input type="checkbox" id="ch-supermode-toggle" style="margin: 0;">
+                        <span style="font-weight:700; color:#a5c7ff;">SuperMode</span>
+                    </label>
                 </div>
-                <label class="ch-switch" style="transform:scale(0.72); transform-origin:right; margin:0; flex-shrink:0;">
-                    <input type="checkbox" id="ch-show-d10" ${_savedShowD10 ? 'checked' : ''}>
-                    <span class="ch-slider"></span>
+            </div>
+
+            <div id="ch-supermode-controls" class="ch-supermode-controls" style="display:none;">
+                <div class="ch-supermode-toolbar">
+                    <span><strong>Live board overlays</strong><small>Insights appear on the chessboard</small></span>
+                    <button type="button" id="ch-supermode-settings" class="ch-supermode-settings-btn" title="Configure SuperMode overlays" aria-label="Configure SuperMode overlays">⚙</button>
+                </div>
+            </div>
+
+            <div style="background:rgba(0,0,0,0.22); border-radius:12px; padding:10px 12px; border:1px solid rgba(255,255,255,0.06); margin-bottom:14px;">
+                <div style="font-size:10px; color:var(--ch-text-secondary); margin-bottom:8px; font-weight:600; letter-spacing:0.06em; text-transform:uppercase;">Arrows</div>
+
+                <div class="ch-row" style="margin-bottom:7px;">
+                    <div style="display:flex; align-items:center; gap:7px; flex:1;">
+                        <span style="width:9px; height:9px; border-radius:50%; flex-shrink:0; background:#4ade80; box-shadow:0 0 5px #4ade8088;"></span>
+                        <span style="font-size:11px; color:var(--ch-text-secondary); width:26px;">D</span>
+                        <input type="number" id="ch-depth-d15" min="1" max="20" value="${_savedD15}" class="ch-input" style="width:48px; padding:4px 6px; font-size:12px; text-align:center;">
+                    </div>
+                    <label class="ch-switch" style="transform:scale(0.72); transform-origin:right; margin:0; flex-shrink:0;">
+                        <input type="checkbox" id="ch-show-d15" ${_savedShowD15 ? 'checked' : ''}>
+                        <span class="ch-slider"></span>
+                    </label>
+                </div>
+
+                <div class="ch-row" style="margin-bottom:7px;">
+                    <div style="display:flex; align-items:center; gap:7px; flex:1;">
+                        <span style="width:9px; height:9px; border-radius:50%; flex-shrink:0; background:#2dd4bf; box-shadow:0 0 5px #2dd4bf88;"></span>
+                        <span style="font-size:11px; color:var(--ch-text-secondary); width:26px;">D</span>
+                        <input type="number" id="ch-depth-d10" min="1" max="20" value="${_savedD10}" class="ch-input" style="width:48px; padding:4px 6px; font-size:12px; text-align:center;">
+                    </div>
+                    <label class="ch-switch" style="transform:scale(0.72); transform-origin:right; margin:0; flex-shrink:0;">
+                        <input type="checkbox" id="ch-show-d10" ${_savedShowD10 ? 'checked' : ''}>
+                        <span class="ch-slider"></span>
+                    </label>
+                </div>
+
+                <div class="ch-row" style="margin-bottom:2px;">
+                    <div style="display:flex; align-items:center; gap:7px; flex:1;">
+                        <span style="width:9px; height:9px; border-radius:50%; flex-shrink:0; background:#38bdf8; box-shadow:0 0 5px #38bdf888;"></span>
+                        <span style="font-size:11px; color:var(--ch-text-secondary); width:26px;">D</span>
+                        <input type="number" id="ch-depth-d5" min="1" max="20" value="${_savedD5}" class="ch-input" style="width:48px; padding:4px 6px; font-size:12px; text-align:center;">
+                    </div>
+                    <label class="ch-switch" style="transform:scale(0.72); transform-origin:right; margin:0; flex-shrink:0;">
+                        <input type="checkbox" id="ch-show-d5" ${_savedShowD5 ? 'checked' : ''}>
+                        <span class="ch-slider"></span>
+                    </label>
+                </div>
+            </div>
+
+            <section id="ch-soft-mistakes-card" class="ch-soft-mistakes-card" style="display:none;" title="On-demand slight inaccuracy finder">
+                <div class="ch-soft-mistakes-head">
+                    <strong>Soft mistakes <span id="ch-soft-mistakes-range-label"></span></strong>
+                    <button type="button" id="ch-btn-find-soft-mistakes" class="ch-soft-mistakes-find-btn" title="Scan on-demand for mild mistakes causing a small evaluation-bar drop">Find</button>
+                </div>
+                <div id="ch-soft-mistakes-list" class="ch-soft-mistakes-list"><span class="ch-soft-mistakes-status">Click Find when you want mild mistakes</span></div>
+            </section>
+
+            <div class="ch-row" style="margin-bottom: 12px;" id="ch-premium-block">
+                <span class="ch-label" style="color: #FFD700; display:flex; align-items:center;">
+                    Human Style 👑 <button class="ch-info-btn" id="ch-human-info">i</button>
+                </span>
+                <label class="ch-switch">
+                    <input type="checkbox" id="ch-human-toggle">
+                    <span class="ch-slider" style="background-color: rgba(255,255,255,0.05); cursor: pointer;"></span>
                 </label>
             </div>
 
-            <!-- d5 row -->
-            <div class="ch-row" style="margin-bottom:2px;">
-                <div style="display:flex; align-items:center; gap:7px; flex:1;">
-                    <span style="width:9px; height:9px; border-radius:50%; flex-shrink:0; background:#38bdf8; box-shadow:0 0 5px #38bdf888;"></span>
-                    <span style="font-size:11px; color:var(--ch-text-secondary); width:26px;">D</span>
-                    <input type="number" id="ch-depth-d5" min="1" max="20" value="${_savedD5}" class="ch-input" style="width:48px; padding:4px 6px; font-size:12px; text-align:center;">
+            <div class="ch-row" style="margin-bottom: 12px;">
+                <span class="ch-label" id="ch-move-counter-text" style="font-size: 12px; color: var(--ch-text-secondary);">Moves: 0/200</span>
+                <button class="ch-btn ch-btn-primary" id="ch-btn-get-moves" style="padding: 6px 10px; font-size: 11px; flex: 0 1 auto;">Get Moves</button>
+            </div>
+
+            <div id="ch-expandable-section" class="ch-expandable" style="position: relative; padding-top: 24px;">
+                <button id="ch-btn-shrink" style="position: absolute; top: 6px; right: 6px; background:none; border:none; color:var(--ch-text-secondary); cursor:pointer; font-size: 14px; padding: 4px; line-height: 1;">✕</button>
+
+                <div id="ch-active-key-display" style="font-size: 11px; color: var(--ch-accent-color); display: none; align-items: center; justify-content: space-between; margin-bottom: 4px;">
+                    <div style="display: flex; align-items: center;">
+                        <span style="color:var(--ch-text-primary);">Key:</span>&nbsp;<span id="ch-active-key-name" style="font-weight:bold;"></span>&nbsp;(<span id="ch-active-key-moves"></span>)
+                        <button class="ch-info-btn" id="ch-active-key-info" style="margin-left: 6px; padding:0; height:16px; width:16px; font-size:10px;">i</button>
+                    </div>
+                    <button id="ch-active-key-remove" style="background:none; border:none; color: #ff4444; cursor:pointer; font-size: 14px; font-weight: bold; padding: 0 4px;" title="Remove Key">✕</button>
                 </div>
-                <label class="ch-switch" style="transform:scale(0.72); transform-origin:right; margin:0; flex-shrink:0;">
-                    <input type="checkbox" id="ch-show-d5" ${_savedShowD5 ? 'checked' : ''}>
-                    <span class="ch-slider"></span>
-                </label>
-            </div>
-        </div>
 
-        <section id="ch-soft-mistakes-card" class="ch-soft-mistakes-card" style="display:none;" title="On-demand slight inaccuracy finder">
-            <div class="ch-soft-mistakes-head">
-                <strong>Soft mistakes <span id="ch-soft-mistakes-range-label"></span></strong>
-                <button type="button" id="ch-btn-find-soft-mistakes" class="ch-soft-mistakes-find-btn" title="Scan on-demand for mild mistakes causing a small evaluation-bar drop">Find</button>
-            </div>
-            <div id="ch-soft-mistakes-list" class="ch-soft-mistakes-list"><span class="ch-soft-mistakes-status">Click Find when you want mild mistakes</span></div>
-        </section>
+                <button class="ch-btn ch-btn-secondary" id="ch-btn-get-key" style="padding: 8px;">1. Get Ad Key (60 Moves)</button>
 
-        <div class="ch-row" style="margin-bottom: 12px;" id="ch-premium-block">
-            <span class="ch-label" style="color: #FFD700; display:flex; align-items:center;">
-                Human Style 👑 <button class="ch-info-btn" id="ch-human-info">i</button>
-            </span>
-            <label class="ch-switch">
-                <input type="checkbox" id="ch-human-toggle">
-                <span class="ch-slider" style="background-color: rgba(255,255,255,0.05); cursor: pointer;"></span>
-            </label>
-        </div>
-
-        <div class="ch-row" style="margin-bottom: 12px;">
-            <span class="ch-label" id="ch-move-counter-text" style="font-size: 12px; color: var(--ch-text-secondary);">Moves: 0/200</span>
-            <button class="ch-btn ch-btn-primary" id="ch-btn-get-moves" style="padding: 6px 10px; font-size: 11px; flex: 0 1 auto;">Get Moves</button>
-        </div>
-
-        <div id="ch-expandable-section" class="ch-expandable" style="position: relative; padding-top: 24px;">
-            <button id="ch-btn-shrink" style="position: absolute; top: 6px; right: 6px; background:none; border:none; color:var(--ch-text-secondary); cursor:pointer; font-size: 14px; padding: 4px; line-height: 1;">✕</button>
-
-            <div id="ch-active-key-display" style="font-size: 11px; color: var(--ch-accent-color); display: none; align-items: center; justify-content: space-between; margin-bottom: 4px;">
-                <div style="display: flex; align-items: center;">
-                    <span style="color:var(--ch-text-primary);">Key:</span>&nbsp;<span id="ch-active-key-name" style="font-weight:bold;"></span>&nbsp;(<span id="ch-active-key-moves"></span>)
-                    <button class="ch-info-btn" id="ch-active-key-info" style="margin-left: 6px; padding:0; height:16px; width:16px; font-size:10px;">i</button>
+                <div style="display: flex; gap: 6px;">
+                    <input type="text" id="ch-key-input" class="ch-input" placeholder="Enter key">
+                    <button class="ch-btn ch-btn-primary" id="ch-btn-submit-key" style="padding: 0 12px; display: flex; align-items: center; justify-content: center; flex-shrink: 0; font-size: 11px;">
+                        Activate
+                    </button>
                 </div>
-                <button id="ch-active-key-remove" style="background:none; border:none; color: #ff4444; cursor:pointer; font-size: 14px; font-weight: bold; padding: 0 4px;" title="Remove Key">✕</button>
+                <button class="ch-btn ch-btn-primary" id="ch-btn-buy-premium" style="padding: 8px; background: #FFD700; color: #000; font-weight: 800;">BUY PREMIUM</button>
             </div>
-
-            <button class="ch-btn ch-btn-secondary" id="ch-btn-get-key" style="padding: 8px;">1. Get Ad Key (60 Moves)</button>
-
-            <div style="display: flex; gap: 6px;">
-                <input type="text" id="ch-key-input" class="ch-input" placeholder="Enter key">
-                <button class="ch-btn ch-btn-primary" id="ch-btn-submit-key" style="padding: 0 12px; display: flex; align-items: center; justify-content: center; flex-shrink: 0; font-size: 11px;">
-                    Activate
-                </button>
-            </div>
-            <button class="ch-btn ch-btn-primary" id="ch-btn-buy-premium" style="padding: 8px; background: #FFD700; color: #000; font-weight: 800;">BUY PREMIUM</button>
         </div>
 
         <hr style="border: none; border-top: 1px solid rgba(255,255,255,0.08); margin: 8px 0 16px 0;">
@@ -428,6 +1295,16 @@ function initUI() {
                 </div>
                 <p class="ch-autoplay-delay-note" id="ch-autoplay-delay-note" aria-live="polite">A new random delay is picked independently for every move.</p>
             </section>
+            <section class="ch-super-settings-group ch-autoplay-timing-group">
+                <div class="ch-super-settings-group-title">Privacy</div>
+                <label class="ch-autoplay-randomizer-toggle" for="ch-streamer-proof-toggle" title="Shortcut: Alt+Shift+H toggles the floating button">
+                    <input type="checkbox" id="ch-streamer-proof-toggle" ${_savedStreamerProof ? 'checked' : ''}>
+                    <span>
+                        <strong>StreamerProof <span id="ch-streamer-bridge-badge" style="font-weight:600; font-size:9px; margin-left:4px;"></span></strong>
+                        <small>No arrows or boxes on page; mirrors live overlay to the OBS-invisible companion app</small>
+                    </span>
+                </label>
+            </section>
         </div>`;
 
     const softMistakesDockEl = document.createElement('div');
@@ -450,68 +1327,169 @@ function initUI() {
     rootEl.appendChild(modalOverlay);
     rootEl.appendChild(superSettingsOverlay);
     rootEl.appendChild(engineSettingsOverlay);
-    document.body.appendChild(rootEl);
 
-    document.getElementById('ch-toggle-engine').checked = useEngine;
-    document.getElementById('ch-supermode-toggle').checked = window.chessHelper.superModeEnabled;
-    document.getElementById('ch-supermode-controls').style.display = window.chessHelper.superModeEnabled ? 'block' : 'none';
+    uiShadow.appendChild(rootEl);
+    (document.body || document.documentElement).appendChild(uiHost);
+
+    uiEl('ch-toggle-engine').checked = useEngine;
+    uiEl('ch-supermode-toggle').checked = window.chessHelper.superModeEnabled;
+    uiEl('ch-supermode-controls').style.display = window.chessHelper.superModeEnabled ? 'block' : 'none';
 
     setupDragEvents();
     setupButtonEvents();
+    applyAccessBlockedUI(window.chessHelper.accessBlocked, localStorage.getItem('ch_install_id') || '');
+
+    if (window.chessHelper.streamerProof && !window.chessHelper.accessBlocked) {
+        startStreamerProofWatcher();
+    }
 
     if (window.chessHelperEngine?.updateMoveUI) window.chessHelperEngine.updateMoveUI();
     if (window.chessHelperEngine?.refreshSoftMistakesCard) window.chessHelperEngine.refreshSoftMistakesCard();
 }
 
 // --- DRAG LOGIC ---
-function setupDragEvents() { const signal = uiAbortController?.signal; bubbleEl.addEventListener('mousedown', dragStart, { signal }); document.addEventListener('mouseup', dragEnd, { signal }); document.addEventListener('mousemove', dragMove, { signal, passive: true }); bubbleEl.addEventListener('touchstart', dragStart, { passive: false, signal }); document.addEventListener('touchend', dragEnd, { signal }); document.addEventListener('touchmove', dragMove, { passive: false, signal }); }
-function dragStart(e) { if (e.target.closest('#chess-helper-panel, #ch-soft-mistakes-dock')) return; drag.active = true; drag.lastTime = Date.now(); if (e.type === "touchstart") { drag.initialX = e.touches[0].clientX - drag.xOffset; drag.initialY = e.touches[0].clientY - drag.yOffset; } else { drag.initialX = e.clientX - drag.xOffset; drag.initialY = e.clientY - drag.yOffset; } }
-function dragEnd(e) { if (!drag.active) return; drag.active = false; startInertia(); }
-function dragMove(e) { if (!drag.active) return; e.preventDefault(); let cx = e.type === "touchmove" ? e.touches[0].clientX : e.clientX; let cy = e.type === "touchmove" ? e.touches[0].clientY : e.clientY; drag.currentX = cx - drag.initialX; drag.currentY = cy - drag.initialY; const now = Date.now(); const dt = now - drag.lastTime; if (dt > 0) { drag.velocityX = (drag.currentX - drag.xOffset) / dt; drag.velocityY = (drag.currentY - drag.yOffset) / dt; } drag.lastTime = now; drag.xOffset = drag.currentX; drag.yOffset = drag.currentY; updateBubbleTransform(); if (panelEl.classList.contains('visible')) closePanel(); }
-function updateBubbleTransform() { const w = window.innerWidth; const h = window.innerHeight; const size = 52; if (drag.xOffset < 0) drag.xOffset = 0; if (drag.yOffset < 0) drag.yOffset = 0; if (drag.xOffset > w - size) drag.xOffset = w - size; if (drag.yOffset > h - size) drag.yOffset = h - size; bubbleEl.style.transform = `translate3d(${drag.xOffset}px, ${drag.yOffset}px, 0)`; }
-function startInertia() { const speed = Math.sqrt(drag.velocityX * drag.velocityX + drag.velocityY * drag.velocityY); if (speed < 0.15) { togglePanel(); return; } function step() { if (drag.active) return; drag.velocityX *= 0.92; drag.velocityY *= 0.92; drag.xOffset += drag.velocityX * 16; drag.yOffset += drag.velocityY * 16; updateBubbleTransform(); if (Math.abs(drag.velocityX) > 0.05 || Math.abs(drag.velocityY) > 0.05) requestAnimationFrame(step); } requestAnimationFrame(step); }
+function setupDragEvents() {
+    const signal = uiAbortController?.signal;
+    bubbleEl.addEventListener('mousedown', dragStart, { signal });
+    document.addEventListener('mouseup', dragEnd, { signal });
+    document.addEventListener('mousemove', dragMove, { signal, passive: true });
+    bubbleEl.addEventListener('touchstart', dragStart, { passive: false, signal });
+    document.addEventListener('touchend', dragEnd, { signal });
+    document.addEventListener('touchmove', dragMove, { passive: false, signal });
+}
+function dragStart(e) {
+    const path = e.composedPath ? e.composedPath() : [];
+    if (path.some(n => n === panelEl || (n?.id === 'ch-soft-mistakes-dock'))) return;
+    drag.active = true;
+    drag.lastTime = Date.now();
+    if (e.type === 'touchstart') {
+        drag.initialX = e.touches[0].clientX - drag.xOffset;
+        drag.initialY = e.touches[0].clientY - drag.yOffset;
+    } else {
+        drag.initialX = e.clientX - drag.xOffset;
+        drag.initialY = e.clientY - drag.yOffset;
+    }
+}
+function dragEnd() { if (!drag.active) return; drag.active = false; startInertia(); }
+function dragMove(e) {
+    if (!drag.active) return;
+    e.preventDefault();
+    const cx = e.type === 'touchmove' ? e.touches[0].clientX : e.clientX;
+    const cy = e.type === 'touchmove' ? e.touches[0].clientY : e.clientY;
+    drag.currentX = cx - drag.initialX;
+    drag.currentY = cy - drag.initialY;
+    const now = Date.now();
+    const dt = now - drag.lastTime;
+    if (dt > 0) {
+        drag.velocityX = (drag.currentX - drag.xOffset) / dt;
+        drag.velocityY = (drag.currentY - drag.yOffset) / dt;
+    }
+    drag.lastTime = now;
+    drag.xOffset = drag.currentX;
+    drag.yOffset = drag.currentY;
+    updateBubbleTransform();
+    if (panelEl.classList.contains('visible')) closePanel();
+}
+function updateBubbleTransform() {
+    const w = window.innerWidth;
+    const h = window.innerHeight;
+    const size = 52;
+    if (drag.xOffset < 0) drag.xOffset = 0;
+    if (drag.yOffset < 0) drag.yOffset = 0;
+    if (drag.xOffset > w - size) drag.xOffset = w - size;
+    if (drag.yOffset > h - size) drag.yOffset = h - size;
+    bubbleEl.style.transform = `translate3d(${drag.xOffset}px, ${drag.yOffset}px, 0)`;
+}
+function startInertia() {
+    const speed = Math.sqrt(drag.velocityX * drag.velocityX + drag.velocityY * drag.velocityY);
+    if (speed < 0.15) { togglePanel(); return; }
+    function step() {
+        if (drag.active) return;
+        drag.velocityX *= 0.92;
+        drag.velocityY *= 0.92;
+        drag.xOffset += drag.velocityX * 16;
+        drag.yOffset += drag.velocityY * 16;
+        updateBubbleTransform();
+        if (Math.abs(drag.velocityX) > 0.05 || Math.abs(drag.velocityY) > 0.05) requestAnimationFrame(step);
+    }
+    requestAnimationFrame(step);
+}
 
 function togglePanel() { panelEl.classList.contains('visible') ? closePanel() : openPanel(); }
 function openPanel() { updatePanelPosition(); panelEl.classList.add('visible'); }
 function closePanel() { panelEl.classList.remove('visible'); }
 
 function updatePanelPosition() {
-    const bubbleRect = bubbleEl.getBoundingClientRect(); const w = window.innerWidth; const h = window.innerHeight;
-    const isExpanded = document.getElementById('ch-expandable-section').classList.contains('open');
-    const panelW = 280; const panelH = isExpanded ? 560 : 460; const margin = 16; let top, left, originX, originY;
-    if (bubbleRect.left > w / 2) { left = bubbleRect.left - panelW - margin; originX = "right"; } else { left = bubbleRect.right + margin; originX = "left"; }
-    if (bubbleRect.top > h / 2) { top = bubbleRect.bottom - panelH; originY = "bottom"; } else { top = bubbleRect.top; originY = "top"; }
-    if (left < margin) left = margin; if (left + panelW > w - margin) left = w - panelW - margin;
-    if (top < margin) top = margin; if (top + panelH > h - margin) top = h - panelH - margin;
-    panelEl.style.top = `${top}px`; panelEl.style.left = `${left}px`; panelEl.style.transformOrigin = `${originX} ${originY}`;
+    const bubbleRect = bubbleEl.getBoundingClientRect();
+    const w = window.innerWidth;
+    const h = window.innerHeight;
+    const isExpanded = Boolean(uiEl('ch-expandable-section')?.classList.contains('open'));
+    const panelW = 280;
+    const panelH = isExpanded ? 560 : 460;
+    const margin = 16;
+    let top, left, originX, originY;
+    if (bubbleRect.left > w / 2) { left = bubbleRect.left - panelW - margin; originX = 'right'; }
+    else { left = bubbleRect.right + margin; originX = 'left'; }
+    if (bubbleRect.top > h / 2) { top = bubbleRect.bottom - panelH; originY = 'bottom'; }
+    else { top = bubbleRect.top; originY = 'top'; }
+    if (left < margin) left = margin;
+    if (left + panelW > w - margin) left = w - panelW - margin;
+    if (top < margin) top = margin;
+    if (top + panelH > h - margin) top = h - panelH - margin;
+    panelEl.style.top = `${top}px`;
+    panelEl.style.left = `${left}px`;
+    panelEl.style.transformOrigin = `${originX} ${originY}`;
 }
 
 window.showCustomModal = function (title, text, btnText = null, btnCallback = null) {
-    document.getElementById('ch-modal-title').innerText = title;
-    document.getElementById('ch-modal-text').innerText = text;
-    const btn = document.getElementById('ch-modal-action-btn');
-    if (btnText) { btn.style.display = 'block'; btn.innerText = btnText; btn.onclick = () => { if (btnCallback) btnCallback(); modalOverlay.classList.remove('visible'); }; }
-    else { btn.style.display = 'none'; }
+    const titleEl = uiEl('ch-modal-title');
+    const textEl = uiEl('ch-modal-text');
+    const btn = uiEl('ch-modal-action-btn');
+    if (!titleEl || !textEl || !btn || !modalOverlay) return;
+    titleEl.innerText = title;
+    textEl.innerText = text;
+    if (btnText) {
+        btn.style.display = 'block';
+        btn.innerText = btnText;
+        btn.onclick = () => { if (btnCallback) btnCallback(); modalOverlay.classList.remove('visible'); };
+    } else {
+        btn.style.display = 'none';
+    }
     modalOverlay.classList.add('visible');
 };
 
 // --- BUTTON EVENTS ---
 function setupButtonEvents() {
     const signal = uiAbortController?.signal;
-    document.getElementById('ch-modal-close').addEventListener('click', () => modalOverlay.classList.remove('visible'), { signal });
+    uiEl('ch-modal-close').addEventListener('click', () => modalOverlay.classList.remove('visible'), { signal });
 
-    document.getElementById('ch-btn-force-refresh').addEventListener('click', (e) => {
+    const copyIdBtn = uiEl('ch-btn-copy-install-id');
+    if (copyIdBtn) {
+        copyIdBtn.addEventListener('click', async () => {
+            const id = uiEl('ch-blocked-install-id')?.textContent || localStorage.getItem('ch_install_id') || '';
+            if (!id) return;
+            try {
+                await navigator.clipboard.writeText(id);
+                copyIdBtn.textContent = 'Copied';
+                setTimeout(() => { copyIdBtn.textContent = 'Copy ID'; }, 1400);
+            } catch (_) {}
+        }, { signal });
+    }
+
+    uiEl('ch-btn-force-refresh').addEventListener('click', (e) => {
         e.preventDefault();
-        e.currentTarget.style.transform = "rotate(180deg)";
-        e.currentTarget.style.transition = "transform 0.3s";
-        setTimeout(() => { e.target.closest('button').style.transform = "rotate(0deg)"; }, 300);
+        const btn = e.currentTarget;
+        btn.style.transform = 'rotate(180deg)';
+        btn.style.transition = 'transform 0.3s';
+        setTimeout(() => { btn.style.transform = 'rotate(0deg)'; }, 300);
+        if (window.chessHelperEngine?.syncInstallProfile) window.chessHelperEngine.syncInstallProfile(0, true);
         if (window.chessHelperEngine?.triggerAutoPlay) window.chessHelperEngine.triggerAutoPlay();
     }, { signal });
 
-    const engineSettingsOverlay = document.getElementById('ch-engine-settings-overlay');
+    const engineSettingsOverlay = uiEl('ch-engine-settings-overlay');
     const closeEngineSettings = () => engineSettingsOverlay.classList.remove('visible');
-    const mujahiStatusEl = document.getElementById('ch-mujahi-status');
-    const mujahiTestBtn = document.getElementById('ch-btn-test-mujahi');
+    const mujahiStatusEl = uiEl('ch-mujahi-status');
+    const mujahiTestBtn = uiEl('ch-btn-test-mujahi');
     const runMujahiHealthCheck = async () => {
         if (!mujahiStatusEl) return;
         mujahiStatusEl.style.color = 'var(--ch-text-secondary)';
@@ -539,20 +1517,74 @@ function setupButtonEvents() {
     if (mujahiTestBtn) {
         mujahiTestBtn.addEventListener('click', runMujahiHealthCheck, { signal });
     }
-    document.getElementById('ch-btn-engine-settings').addEventListener('click', () => {
+    const updateStreamerBridgeBadge = (res) => {
+        const badge = uiEl('ch-streamer-bridge-badge');
+        if (!badge) return;
+        if (!window.chessHelper.streamerProof) {
+            badge.textContent = '';
+            return;
+        }
+        if (res?.connected || res?.ok) {
+            badge.style.color = '#4ade80';
+            badge.textContent = '· Connected';
+        } else {
+            badge.style.color = '#f59e0b';
+            badge.textContent = '· Companion offline';
+        }
+    };
+    const pingStreamerCompanion = () => {
+        if (typeof chrome === 'undefined' || !chrome.runtime?.sendMessage) {
+            updateStreamerBridgeBadge({ ok: false });
+            return;
+        }
+        chrome.runtime.sendMessage({ type: 'STREAMER_PING' }, (res) => {
+            void chrome.runtime.lastError;
+            updateStreamerBridgeBadge(res);
+        });
+    };
+    uiEl('ch-btn-engine-settings').addEventListener('click', () => {
         engineSettingsOverlay.classList.add('visible');
         if (normalizeEngineProvider(window.chessHelper.engineProvider) === 'mujahi') {
             runMujahiHealthCheck();
         }
+        if (window.chessHelper.streamerProof) pingStreamerCompanion();
     }, { signal });
-    document.getElementById('ch-engine-settings-close').addEventListener('click', closeEngineSettings, { signal });
+    uiEl('ch-engine-settings-close').addEventListener('click', closeEngineSettings, { signal });
     engineSettingsOverlay.addEventListener('click', (e) => { if (e.target === engineSettingsOverlay) closeEngineSettings(); }, { signal });
 
-    const randomizerToggle = document.getElementById('ch-autoplay-randomizer-enabled');
-    const randomizerFields = document.getElementById('ch-autoplay-delay-fields');
-    const randomizerMin = document.getElementById('ch-autoplay-delay-min');
-    const randomizerMax = document.getElementById('ch-autoplay-delay-max');
-    const randomizerNote = document.getElementById('ch-autoplay-delay-note');
+    const streamerProofToggle = uiEl('ch-streamer-proof-toggle');
+    if (streamerProofToggle) {
+        streamerProofToggle.addEventListener('change', (e) => {
+            const enabled = Boolean(e.target.checked);
+            window.chessHelper.streamerProof = enabled;
+            localStorage.setItem('ch_streamer_proof', String(enabled));
+            if (enabled) {
+                clearAllArrowsDomOnly();
+                startStreamerProofWatcher();
+                if (window.chessHelperEngine?.refreshSuperMode) window.chessHelperEngine.refreshSuperMode();
+                if (window.chessHelperEngine?.refreshSoftMistakesCard) window.chessHelperEngine.refreshSoftMistakesCard();
+                window.syncStreamerCompanion(true);
+                pingStreamerCompanion();
+            } else {
+                stopStreamerProofWatcher();
+                updateStreamerBridgeBadge({ ok: false });
+                if (typeof chrome !== 'undefined' && chrome.runtime?.sendMessage) {
+                    chrome.runtime.sendMessage({ type: 'STREAMER_SYNC', state: { enabled: false, visible: false } }, () => {
+                        void chrome.runtime.lastError;
+                    });
+                }
+                if (window.chessHelperEngine?.refreshSuperMode) window.chessHelperEngine.refreshSuperMode();
+                if (window.chessHelperEngine?.refreshSoftMistakesCard) window.chessHelperEngine.refreshSoftMistakesCard();
+                if (window.chessHelperEngine?.triggerAutoPlay) window.chessHelperEngine.triggerAutoPlay();
+            }
+        }, { signal });
+    }
+
+    const randomizerToggle = uiEl('ch-autoplay-randomizer-enabled');
+    const randomizerFields = uiEl('ch-autoplay-delay-fields');
+    const randomizerMin = uiEl('ch-autoplay-delay-min');
+    const randomizerMax = uiEl('ch-autoplay-delay-max');
+    const randomizerNote = uiEl('ch-autoplay-delay-note');
     randomizerNote.textContent = _savedAutoplayRandomizerEnabled
         ? `Each move will wait a random ${_savedAutoplayDelayMin}–${_savedAutoplayDelayMax} ms before playing.`
         : 'Random delay is off. Auto-play uses its normal timing.';
@@ -580,19 +1612,19 @@ function setupButtonEvents() {
     randomizerMin.addEventListener('change', saveAutoplayRandomizer, { signal });
     randomizerMax.addEventListener('change', saveAutoplayRandomizer, { signal });
 
-    const softMistakesFindBtn = document.getElementById('ch-btn-find-soft-mistakes');
+    const softMistakesFindBtn = uiEl('ch-btn-find-soft-mistakes');
     if (softMistakesFindBtn) {
         softMistakesFindBtn.addEventListener('click', () => {
             if (window.chessHelperEngine?.findSoftMistakes) window.chessHelperEngine.findSoftMistakes();
         }, { signal });
     }
-    const softMistakesDockFindBtn = document.getElementById('ch-dock-find-soft-mistakes');
+    const softMistakesDockFindBtn = uiEl('ch-dock-find-soft-mistakes');
     if (softMistakesDockFindBtn) {
         softMistakesDockFindBtn.addEventListener('click', () => {
             if (window.chessHelperEngine?.findSoftMistakes) window.chessHelperEngine.findSoftMistakes();
         }, { signal });
     }
-    const softMistakesDockClearBtn = document.getElementById('ch-dock-clear-soft-mistakes');
+    const softMistakesDockClearBtn = uiEl('ch-dock-clear-soft-mistakes');
     if (softMistakesDockClearBtn) {
         softMistakesDockClearBtn.addEventListener('click', () => {
             if (window.chessHelperEngine?.clearSoftMistakes) window.chessHelperEngine.clearSoftMistakes();
@@ -619,7 +1651,7 @@ function setupButtonEvents() {
         }, { signal });
     });
 
-    document.getElementById('ch-master-toggle').addEventListener('change', (e) => {
+    uiEl('ch-master-toggle').addEventListener('change', (e) => {
         window.chessHelper.masterToggle = e.target.checked;
         if (!e.target.checked) {
             window.clearAllArrows();
@@ -628,7 +1660,7 @@ function setupButtonEvents() {
         if (window.chessHelperEngine?.refreshSoftMistakesCard) window.chessHelperEngine.refreshSoftMistakesCard();
     }, { signal });
 
-    document.getElementById('ch-toggle-autoplay').addEventListener('change', (e) => {
+    uiEl('ch-toggle-autoplay').addEventListener('change', (e) => {
         if (window.chessHelperEngine?.setAutoPlay) window.chessHelperEngine.setAutoPlay(e.target.checked);
         else {
             window.chessHelper.autoPlay = e.target.checked;
@@ -636,15 +1668,15 @@ function setupButtonEvents() {
         }
     }, { signal });
 
-    document.getElementById('ch-toggle-engine').addEventListener('change', (e) => {
+    uiEl('ch-toggle-engine').addEventListener('change', (e) => {
         window.chessHelper.useEngine = e.target.checked;
         localStorage.setItem('ch_use_engine', String(e.target.checked));
         if (window.chessHelperEngine?.triggerAutoPlay) window.chessHelperEngine.triggerAutoPlay();
     }, { signal });
 
-    const superModeToggle = document.getElementById('ch-supermode-toggle');
-    const superModeControls = document.getElementById('ch-supermode-controls');
-    const superSettingsOverlay = document.getElementById('ch-super-settings-overlay');
+    const superModeToggle = uiEl('ch-supermode-toggle');
+    const superModeControls = uiEl('ch-supermode-controls');
+    const superSettingsOverlay = uiEl('ch-super-settings-overlay');
     const closeSuperSettings = () => superSettingsOverlay.classList.remove('visible');
     superModeToggle.addEventListener('change', (e) => {
         window.chessHelper.superModeEnabled = e.target.checked;
@@ -655,16 +1687,21 @@ function setupButtonEvents() {
         if (window.chessHelperEngine?.refreshSoftMistakesCard) window.chessHelperEngine.refreshSoftMistakesCard();
     }, { signal });
 
-    document.getElementById('ch-supermode-settings').addEventListener('click', () => superSettingsOverlay.classList.add('visible'), { signal });
-    document.getElementById('ch-super-settings-close').addEventListener('click', closeSuperSettings, { signal });
+    uiEl('ch-supermode-settings').addEventListener('click', () => superSettingsOverlay.classList.add('visible'), { signal });
+    uiEl('ch-super-settings-close').addEventListener('click', closeSuperSettings, { signal });
     superSettingsOverlay.addEventListener('click', (e) => { if (e.target === superSettingsOverlay) closeSuperSettings(); }, { signal });
-    document.addEventListener('keydown', (e) => { if (e.key === 'Escape') { closeSuperSettings(); closeEngineSettings(); } }, { signal });
+    document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape') { closeSuperSettings(); closeEngineSettings(); }
+        if (e.altKey && e.shiftKey && (e.key === 'H' || e.key === 'h')) {
+            if (uiHost) uiHost.style.display = uiHost.style.display === 'none' ? '' : 'none';
+        }
+    }, { signal });
 
-    const softMistakesSettingsOptions = document.getElementById('ch-soft-mistakes-settings-options');
-    const softMistakesMinInput = document.getElementById('ch-soft-mistakes-min-drop');
-    const softMistakesMaxInput = document.getElementById('ch-soft-mistakes-max-drop');
-    const softMistakesCountSelect = document.getElementById('ch-soft-mistakes-count');
-    const softMistakesSettingsNote = document.getElementById('ch-soft-mistakes-settings-note');
+    const softMistakesSettingsOptions = uiEl('ch-soft-mistakes-settings-options');
+    const softMistakesMinInput = uiEl('ch-soft-mistakes-min-drop');
+    const softMistakesMaxInput = uiEl('ch-soft-mistakes-max-drop');
+    const softMistakesCountSelect = uiEl('ch-soft-mistakes-count');
+    const softMistakesSettingsNote = uiEl('ch-soft-mistakes-settings-note');
     const syncSoftMistakesSettingsAvailability = () => {
         if (softMistakesSettingsOptions) {
             softMistakesSettingsOptions.dataset.disabled = String(!window.chessHelper.superModeFeatures.softMistakes);
@@ -712,9 +1749,9 @@ function setupButtonEvents() {
         }, { signal });
     });
 
-    const pvPliesSelect = document.getElementById('ch-super-pv-plies');
-    const hudCornerSelect = document.getElementById('ch-super-hud-corner');
-    const hudCompactCheckbox = document.getElementById('ch-super-hud-compact');
+    const pvPliesSelect = uiEl('ch-super-pv-plies');
+    const hudCornerSelect = uiEl('ch-super-hud-corner');
+    const hudCompactCheckbox = uiEl('ch-super-hud-compact');
     pvPliesSelect.addEventListener('change', (e) => {
         const val = Math.max(2, Math.min(5, Number.parseInt(e.target.value, 10) || 3));
         e.target.value = String(val);
@@ -736,12 +1773,12 @@ function setupButtonEvents() {
         if (window.chessHelperEngine?.refreshSuperMode) window.chessHelperEngine.refreshSuperMode();
     }, { signal });
 
-    document.getElementById('ch-supermode-review').addEventListener('click', () => {
+    uiEl('ch-supermode-review').addEventListener('click', () => {
         if (window.chessHelperEngine?.reviewSuperModeSession) window.chessHelperEngine.reviewSuperModeSession();
         closeSuperSettings();
     }, { signal });
 
-    document.getElementById('ch-supermode-clear').addEventListener('click', () => {
+    uiEl('ch-supermode-clear').addEventListener('click', () => {
         for (const feature of SUPER_MODE_FEATURES) {
             window.chessHelper.superModeFeatures[feature.key] = false;
             localStorage.setItem(`ch_super_${feature.key}`, 'false');
@@ -755,12 +1792,11 @@ function setupButtonEvents() {
         if (window.chessHelperEngine?.refreshSuperMode) window.chessHelperEngine.refreshSuperMode();
     }, { signal });
 
-    // Arrow depth + visibility controls
     for (const key of ['d5', 'd10', 'd15']) {
         const lsDepthKey = `ch_depth_${key}`;
         const lsShowKey  = `ch_show_${key}`;
 
-        document.getElementById(`ch-depth-${key}`).addEventListener('change', (e) => {
+        uiEl(`ch-depth-${key}`).addEventListener('change', (e) => {
             const val = Math.max(1, Math.min(20, parseInt(e.target.value) || 1));
             e.target.value = val;
             window.chessHelper.arrows[key].depth = val;
@@ -768,7 +1804,7 @@ function setupButtonEvents() {
             if (window.chessHelperEngine?.triggerAutoPlay) window.chessHelperEngine.triggerAutoPlay();
         }, { signal });
 
-        document.getElementById(`ch-show-${key}`).addEventListener('change', (e) => {
+        uiEl(`ch-show-${key}`).addEventListener('change', (e) => {
             window.chessHelper.arrows[key].show = e.target.checked;
             localStorage.setItem(lsShowKey, String(e.target.checked));
             if (!e.target.checked) window.clearArrow(key);
@@ -776,7 +1812,7 @@ function setupButtonEvents() {
         }, { signal });
     }
 
-    document.getElementById('ch-autoplay-arrow').addEventListener('change', (e) => {
+    uiEl('ch-autoplay-arrow').addEventListener('change', (e) => {
         const value = ['d15', 'd10', 'd5', 'random-blue-teal'].includes(e.target.value) ? e.target.value : 'd15';
         window.chessHelper.autoplayArrow = value;
         e.target.value = value;
@@ -784,26 +1820,26 @@ function setupButtonEvents() {
         if (window.chessHelperEngine?.triggerAutoPlay) window.chessHelperEngine.triggerAutoPlay();
     }, { signal });
 
-    document.getElementById('ch-human-info').addEventListener('click', (e) => {
+    uiEl('ch-human-info').addEventListener('click', (e) => {
         e.preventDefault();
-        window.showCustomModal("Human Style 👑", "Plays exactly like a human grandmaster. It makes moves that look natural to avoid detection, without compromising your win chance.");
+        window.showCustomModal('Human Style 👑', 'Plays exactly like a human grandmaster. It makes moves that look natural to avoid detection, without compromising your win chance.');
     }, { signal });
 
-    document.getElementById('ch-human-toggle').addEventListener('click', (e) => {
+    uiEl('ch-human-toggle').addEventListener('click', (e) => {
         const isPremium = localStorage.getItem('ch_is_premium') === 'true';
-        if (!isPremium) { e.preventDefault(); window.showCustomModal("Premium Feature", "Human Style is reserved for Premium users. Get your key to unlock stealth mode."); }
+        if (!isPremium) { e.preventDefault(); window.showCustomModal('Premium Feature', 'Human Style is reserved for Premium users. Get your key to unlock stealth mode.'); }
     }, { signal });
 
-    const expandSection = document.getElementById('ch-expandable-section');
-    document.getElementById('ch-btn-get-moves').addEventListener('click', () => { expandSection.classList.add('open'); updatePanelPosition(); }, { signal });
-    document.getElementById('ch-btn-shrink').addEventListener('click', () => { expandSection.classList.remove('open'); updatePanelPosition(); }, { signal });
+    const expandSection = uiEl('ch-expandable-section');
+    uiEl('ch-btn-get-moves').addEventListener('click', () => { expandSection.classList.add('open'); updatePanelPosition(); }, { signal });
+    uiEl('ch-btn-shrink').addEventListener('click', () => { expandSection.classList.remove('open'); updatePanelPosition(); }, { signal });
 
-    document.getElementById('ch-active-key-info').addEventListener('click', (e) => {
+    uiEl('ch-active-key-info').addEventListener('click', (e) => {
         e.preventDefault();
-        window.showCustomModal("Key Info", "This temporary key is for moves 60 and depth 7. You can get temporary keys or buy Premium keys from our website.");
+        window.showCustomModal('Key Info', 'This temporary key is for moves 60 and depth 7. You can get temporary keys or buy Premium keys from our website.');
     }, { signal });
 
-    document.getElementById('ch-active-key-remove').addEventListener('click', (e) => {
+    uiEl('ch-active-key-remove').addEventListener('click', (e) => {
         e.preventDefault();
         const activeKey = localStorage.getItem('ch_active_key');
         const currentBonus = parseInt(localStorage.getItem('ch_bonus_moves') || '0');
@@ -818,38 +1854,60 @@ function setupButtonEvents() {
         localStorage.removeItem('ch_is_premium');
         localStorage.setItem('ch_bonus_moves', '0');
         if (window.chessHelperEngine?.updateMoveUI) window.chessHelperEngine.updateMoveUI();
+        if (window.chessHelperEngine?.syncInstallProfile) window.chessHelperEngine.syncInstallProfile(0, true);
     }, { signal });
 
-    document.getElementById('ch-btn-get-key').addEventListener('click', () => window.open('https://xndroid.store/ads-page-placeholder', '_blank'), { signal });
-    document.getElementById('ch-btn-buy-premium').addEventListener('click', () => window.open('https://xndroid.store/premium-placeholder', '_blank'), { signal });
+    uiEl('ch-btn-get-key').addEventListener('click', () => window.open('https://xndroid.store/ads-page-placeholder', '_blank'), { signal });
+    uiEl('ch-btn-buy-premium').addEventListener('click', () => window.open('https://xndroid.store/premium-placeholder', '_blank'), { signal });
 
-    document.getElementById('ch-btn-submit-key').addEventListener('click', async () => {
-        const input = document.getElementById('ch-key-input').value.trim().toUpperCase();
+    uiEl('ch-btn-submit-key').addEventListener('click', async () => {
+        const keyInputEl = uiEl('ch-key-input');
+        const input = (keyInputEl?.value || '').trim().toUpperCase();
         if (!input) return;
         const currentBonus = parseInt(localStorage.getItem('ch_bonus_moves') || '0');
         const activeKey = localStorage.getItem('ch_active_key');
         const isPremium = localStorage.getItem('ch_is_premium') === 'true';
         let savedKeys = JSON.parse(localStorage.getItem('ch_saved_keys') || '{}');
-        if (input === activeKey) { window.showCustomModal("Key Active", `Key ${input} is already active.`); return; }
-        const btnSubmit = document.getElementById('ch-btn-submit-key');
+        if (input === activeKey) { window.showCustomModal('Key Active', `Key ${input} is already active.`); return; }
+        const btnSubmit = uiEl('ch-btn-submit-key');
         const originalContent = btnSubmit.innerHTML;
         btnSubmit.innerHTML = `<span style="font-size: 10px;">...</span>`;
         btnSubmit.disabled = true;
         try {
-            const res = await fetch('https://xndroid.store/api/verify-key', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ key: input }) });
+            const installId = window.chessHelperEngine?.getInstallId?.() || localStorage.getItem('ch_install_id') || '';
+            const res = await fetch('https://xndroid.store/api/verify-key', {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    ...(installId ? { 'X-Install-Id': installId } : {}),
+                },
+                body: JSON.stringify({ key: input, ...(installId ? { installId } : {}) }),
+            });
             const data = await res.json();
-            if (!data.valid) { window.showCustomModal("Invalid Key", data.error || "The key you entered is not valid or has expired."); btnSubmit.innerHTML = originalContent; btnSubmit.disabled = false; return; }
+            if (res.status === 403 || data.accessBlocked) {
+                window.chessHelperEngine?.setAccessBlocked?.(true, data.error || 'Access disabled by administrator.');
+                window.showCustomModal('Access Disabled', `${data.error || 'Access disabled by administrator.'}\n\nInstall ID: ${installId}`);
+                btnSubmit.innerHTML = originalContent;
+                btnSubmit.disabled = false;
+                return;
+            }
+            if (!data.valid) {
+                window.showCustomModal('Invalid Key', data.error || 'The key you entered is not valid or has expired.');
+                btnSubmit.innerHTML = originalContent;
+                btnSubmit.disabled = false;
+                return;
+            }
             if (activeKey) {
                 if (isPremium) { savedKeys[activeKey] = 'UNLIMITED'; localStorage.removeItem('ch_is_premium'); }
                 else if (currentBonus > 0) savedKeys[activeKey] = currentBonus;
             }
-            let activatingPremium = data.isPremium || false;
-            let newBonus = data.moves_remain || 0;
+            const activatingPremium = data.isPremium || false;
+            const newBonus = data.moves_remain || 0;
             if (activatingPremium) {
                 localStorage.setItem('ch_is_premium', 'true');
-                window.showCustomModal("Premium Activated 💎", `Key ${input} is active. You have unlimited moves and max depth.`);
+                window.showCustomModal('Premium Activated 💎', `Key ${input} is active. You have unlimited moves and max depth.`);
             } else {
-                window.showCustomModal("Success!", `${newBonus} Moves have been loaded from your key.`);
+                window.showCustomModal('Success!', `${newBonus} Moves have been loaded from your key.`);
             }
             if (savedKeys[input]) delete savedKeys[input];
             localStorage.setItem('ch_saved_keys', JSON.stringify(savedKeys));
@@ -857,9 +1915,10 @@ function setupButtonEvents() {
             if (!activatingPremium) localStorage.setItem('ch_bonus_moves', newBonus.toString());
             if (window.chessHelperEngine?.updateMoveUI) window.chessHelperEngine.updateMoveUI();
             if (window.chessHelperEngine?.warmMujahiKey) window.chessHelperEngine.warmMujahiKey(input, true);
-            document.getElementById('ch-key-input').value = "";
+            if (window.chessHelperEngine?.syncInstallProfile) window.chessHelperEngine.syncInstallProfile(0, true);
+            if (keyInputEl) keyInputEl.value = '';
         } catch (error) {
-            window.showCustomModal("Network Error", "Could not connect to the verification server.");
+            window.showCustomModal('Network Error', 'Could not connect to the verification server.');
         }
         btnSubmit.innerHTML = originalContent;
         btnSubmit.disabled = false;
@@ -879,40 +1938,192 @@ const _colToNum = { 'a': 1, 'b': 2, 'c': 3, 'd': 4, 'e': 5, 'f': 6, 'g': 7, 'h':
 
 function _getBoard() { return document.querySelector('wc-chess-board') || document.querySelector('.board') || document.querySelector('chess-board'); }
 
+window.chessHelperStreamerState = {
+    arrows: {},
+    superMode: null,
+    softMistakes: null,
+    fen: '',
+};
+
+let _streamerSyncTimer = null;
+let _streamerPollTimer = null;
+let _streamerResizeObserver = null;
+let _streamerLastGeomSig = '';
+let _streamerGeomHandler = null;
+
+function getBoardScreenMetrics() {
+    const board = _getBoard();
+    if (!board || !board.isConnected) return null;
+    const rect = board.getBoundingClientRect();
+    if (rect.width < 40 || rect.height < 40) return null;
+    const borderX = Math.max(0, (window.outerWidth - window.innerWidth) / 2);
+    const chromeTop = Math.max(0, window.outerHeight - window.innerHeight - borderX);
+    return {
+        x: Math.round(window.screenX + borderX + rect.left),
+        y: Math.round(window.screenY + chromeTop + rect.top),
+        width: Math.round(rect.width),
+        height: Math.round(rect.height),
+        flipped: board.classList.contains('flipped'),
+    };
+}
+
+function sendStreamerPayload() {
+    if (!window.chessHelper?.streamerProof || window.chessHelper?.accessBlocked) return;
+    if (typeof chrome === 'undefined' || !chrome.runtime?.sendMessage) return;
+    const metrics = getBoardScreenMetrics();
+    const fen = window.chessHelperEngine?.getFEN ? (window.chessHelperEngine.getFEN() || '') : (window.chessHelperStreamerState.fen || '');
+    window.chessHelperStreamerState.fen = fen;
+    const visible = !document.hidden && window.chessHelper.masterToggle !== false && Boolean(metrics);
+    const payload = {
+        enabled: true,
+        visible,
+        tabHidden: Boolean(document.hidden),
+        masterToggle: window.chessHelper.masterToggle !== false,
+        fen,
+        myColor: window.chessHelperEngine?.getMyColor ? window.chessHelperEngine.getMyColor() : (metrics?.flipped ? 'b' : 'w'),
+        flipped: Boolean(metrics?.flipped),
+        boardBounds: metrics ? { x: metrics.x, y: metrics.y, width: metrics.width, height: metrics.height } : null,
+        arrows: { ...window.chessHelperStreamerState.arrows },
+        arrowShow: {
+            d15: Boolean(window.chessHelper.arrows?.d15?.show),
+            d10: Boolean(window.chessHelper.arrows?.d10?.show),
+            d5: Boolean(window.chessHelper.arrows?.d5?.show),
+        },
+        superMode: window.chessHelperStreamerState.superMode || null,
+        softMistakes: window.chessHelperStreamerState.softMistakes || null,
+        updatedAt: Date.now(),
+    };
+    try {
+        chrome.runtime.sendMessage({ type: 'STREAMER_SYNC', state: payload }, (res) => {
+            void chrome.runtime.lastError;
+            const badge = uiEl('ch-streamer-bridge-badge');
+            if (badge && window.chessHelper?.streamerProof) {
+                badge.style.color = (res?.connected || res?.ok) ? '#4ade80' : '#f59e0b';
+                badge.textContent = (res?.connected || res?.ok) ? '· Connected' : '· Companion offline';
+            }
+        });
+    } catch (_) {}
+}
+
+window.syncStreamerCompanion = function (immediate = false) {
+    if (!window.chessHelper?.streamerProof || window.chessHelper?.accessBlocked) return;
+    if (immediate) {
+        if (_streamerSyncTimer) { clearTimeout(_streamerSyncTimer); _streamerSyncTimer = null; }
+        sendStreamerPayload();
+        return;
+    }
+    if (_streamerSyncTimer) return;
+    _streamerSyncTimer = setTimeout(() => {
+        _streamerSyncTimer = null;
+        sendStreamerPayload();
+    }, 35);
+};
+
+function startStreamerProofWatcher() {
+    stopStreamerProofWatcher();
+    const checkGeom = () => {
+        if (!window.chessHelper?.streamerProof || window.chessHelper?.accessBlocked || document.hidden) return;
+        const m = getBoardScreenMetrics();
+        const sig = m ? `${m.x},${m.y},${m.width},${m.height},${m.flipped}` : 'none';
+        if (sig !== _streamerLastGeomSig) {
+            _streamerLastGeomSig = sig;
+            window.syncStreamerCompanion(true);
+        }
+    };
+    _streamerGeomHandler = checkGeom;
+    _streamerPollTimer = setInterval(checkGeom, 250);
+    const board = _getBoard();
+    if (board && typeof ResizeObserver === 'function') {
+        _streamerResizeObserver = new ResizeObserver(() => window.syncStreamerCompanion(false));
+        _streamerResizeObserver.observe(board);
+    }
+    window.addEventListener('resize', checkGeom);
+    window.addEventListener('scroll', checkGeom, { passive: true });
+}
+
+function stopStreamerProofWatcher() {
+    if (_streamerSyncTimer) { clearTimeout(_streamerSyncTimer); _streamerSyncTimer = null; }
+    if (_streamerPollTimer) { clearInterval(_streamerPollTimer); _streamerPollTimer = null; }
+    if (_streamerResizeObserver) { _streamerResizeObserver.disconnect(); _streamerResizeObserver = null; }
+    if (_streamerGeomHandler) {
+        window.removeEventListener('resize', _streamerGeomHandler);
+        window.removeEventListener('scroll', _streamerGeomHandler);
+        _streamerGeomHandler = null;
+    }
+    _streamerLastGeomSig = '';
+}
+
+function clearAllArrowsDomOnly() {
+    if (boardArrowsLayer) boardArrowsLayer.replaceChildren();
+}
+
 window.clearArrow = function (key) {
-    document.querySelectorAll(`.ch-arrow-svg-${key}, .ch-highlight-${key}`).forEach(el => el.remove());
+    if (window.chessHelperStreamerState?.arrows?.[key]) {
+        delete window.chessHelperStreamerState.arrows[key];
+        window.syncStreamerCompanion();
+    }
+    if (boardArrowsLayer) {
+        boardArrowsLayer.querySelectorAll(`.ch-arrow-svg-${key}, .ch-highlight-${key}`).forEach(el => el.remove());
+    }
 };
 
 window.clearAllArrows = function () {
-    document.querySelectorAll('.ch-arrow-svg, .ch-highlight').forEach(el => el.remove());
+    if (window.chessHelperStreamerState && Object.keys(window.chessHelperStreamerState.arrows).length) {
+        window.chessHelperStreamerState.arrows = {};
+        window.syncStreamerCompanion();
+    }
+    clearAllArrowsDomOnly();
 };
 
 window.drawArrow = function (key, move) {
-    window.clearArrow(key);
+    if (boardArrowsLayer) {
+        boardArrowsLayer.querySelectorAll(`.ch-arrow-svg-${key}, .ch-highlight-${key}`).forEach(el => el.remove());
+    }
+    if (!move || window.chessHelper?.accessBlocked) {
+        if (window.chessHelperStreamerState?.arrows?.[key]) {
+            delete window.chessHelperStreamerState.arrows[key];
+            window.syncStreamerCompanion();
+        }
+        return;
+    }
+    if (window.chessHelperStreamerState) {
+        window.chessHelperStreamerState.arrows[key] = move;
+        window.syncStreamerCompanion();
+    }
+    if (window.chessHelper?.streamerProof) {
+        clearAllArrowsDomOnly();
+        return;
+    }
     const board = _getBoard();
-    if (!board || !move) return;
+    if (!board) return;
+    const overlay = ensureBoardOverlay(board);
+    if (!overlay?.arrowsLayer) return;
 
     const cfg = ARROW_CONFIG[key] || ARROW_CONFIG.d15;
     const startSq = move.substring(0, 2);
     const endSq = move.substring(2, 4);
-    const sqClass = (sq) => `square-${_colToNum[sq[0]]}${sq[1]}`;
     const isFlipped = board.classList.contains('flipped');
 
-    // Highlight squares
     const mkHL = (sq, color) => {
+        const col = _colToNum[sq[0]];
+        const row = parseInt(sq[1], 10);
+        if (!col || Number.isNaN(row)) return;
+        const leftPct = (isFlipped ? 8 - col : col - 1) * 12.5;
+        const topPct = (isFlipped ? row - 1 : 8 - row) * 12.5;
         const div = document.createElement('div');
-        div.className = `ch-highlight ch-highlight-${key} ${sqClass(sq)}`;
+        div.className = `ch-highlight ch-highlight-${key}`;
+        div.style.left = `${leftPct}%`;
+        div.style.top = `${topPct}%`;
         div.style.backgroundColor = color;
-        board.appendChild(div);
+        overlay.arrowsLayer.appendChild(div);
     };
     mkHL(startSq, cfg.hlStart);
     mkHL(endSq, cfg.hlEnd);
 
-    // SVG arrow
     const getCenter = (sq) => {
         const col = _colToNum[sq[0]];
-        const row = parseInt(sq[1]);
-        if (!col || isNaN(row)) return null;
+        const row = parseInt(sq[1], 10);
+        if (!col || Number.isNaN(row)) return null;
         const size = 12.5, half = 6.25;
         let x, y;
         if (!isFlipped) { x = (col - 1) * size + half; y = (8 - row) * size + half; }
@@ -924,28 +2135,27 @@ window.drawArrow = function (key, move) {
     const e = getCenter(endSq);
     if (!s || !e) return;
 
-    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
-    svg.setAttribute("viewBox", "0 0 100 100");
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    svg.setAttribute('viewBox', '0 0 100 100');
     svg.classList.add('ch-arrow-svg', `ch-arrow-svg-${key}`);
 
-    const line = document.createElementNS("http://www.w3.org/2000/svg", "line");
-    line.setAttribute("x1", s.x); line.setAttribute("y1", s.y);
-    line.setAttribute("x2", e.x); line.setAttribute("y2", e.y);
+    const line = document.createElementNS('http://www.w3.org/2000/svg', 'line');
+    line.setAttribute('x1', s.x); line.setAttribute('y1', s.y);
+    line.setAttribute('x2', e.x); line.setAttribute('y2', e.y);
     line.classList.add('ch-arrow-line');
     line.setAttribute('stroke', cfg.stroke);
     line.style.animation = `dash ${cfg.speed}s linear infinite`;
 
-    const circle = document.createElementNS("http://www.w3.org/2000/svg", "circle");
-    circle.setAttribute("cx", e.x); circle.setAttribute("cy", e.y);
-    circle.setAttribute("r", "2.2");
-    circle.setAttribute("fill", cfg.stroke);
+    const circle = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
+    circle.setAttribute('cx', e.x); circle.setAttribute('cy', e.y);
+    circle.setAttribute('r', '2.2');
+    circle.setAttribute('fill', cfg.stroke);
 
     svg.appendChild(line);
     svg.appendChild(circle);
-    board.appendChild(svg);
+    overlay.arrowsLayer.appendChild(svg);
 };
 
-// Backward compat shims
 window.drawDottedMove = function (move, source = 'engine') {
     const key = source === 'database' ? 'database' : 'd15';
     window.drawArrow(key, move);

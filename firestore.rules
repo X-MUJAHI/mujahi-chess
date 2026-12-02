@@ -1,0 +1,217 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // 1. Global Safety Net (Default Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // 2. Hardened Global Helpers
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isEmailVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isBootstrappedAdmin() {
+      return isEmailVerified() && request.auth.token.email == 'ri96414693@gmail.com';
+    }
+
+    function isAdmin() {
+      return isBootstrappedAdmin() ||
+        (isEmailVerified() && exists(/databases/$(database)/documents/admins/$(request.auth.uid)));
+    }
+
+    // 3. Entity Validation Blueprints
+    function isValidAdminRecord(data) {
+      return data.keys().hasAll(['uid', 'email', 'role', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'email', 'role', 'createdAt', 'updatedAt']) &&
+        data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128 &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 120 &&
+        data.role is string && data.role == 'admin' &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidUserProfile(data) {
+      return data.keys().hasAll([
+          'installId', 'allowed', 'note', 'activeKey', 'tier',
+          'engineProvider', 'extensionVersion', 'userAgent',
+          'firstSeenAt', 'lastSeenAt', 'moveCount', 'movesRemain',
+          'managedBy', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'installId', 'allowed', 'note', 'activeKey', 'tier',
+          'engineProvider', 'extensionVersion', 'userAgent',
+          'firstSeenAt', 'lastSeenAt', 'moveCount', 'movesRemain',
+          'managedBy', 'createdAt', 'updatedAt'
+        ]) &&
+        data.installId is string && data.installId.size() >= 8 && data.installId.size() <= 64 &&
+        data.installId.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.allowed is bool &&
+        data.note is string && data.note.size() <= 200 &&
+        data.activeKey is string && data.activeKey.size() <= 32 &&
+        data.tier is string && data.tier in ['free', 'temporary', 'premium', 'unlimited'] &&
+        data.engineProvider is string && data.engineProvider.size() <= 40 &&
+        data.extensionVersion is string && data.extensionVersion.size() <= 24 &&
+        data.userAgent is string && data.userAgent.size() <= 240 &&
+        data.firstSeenAt is string && data.firstSeenAt.size() <= 40 &&
+        data.lastSeenAt is string && data.lastSeenAt.size() <= 40 &&
+        data.moveCount is int && data.moveCount >= 0 &&
+        data.movesRemain is int && data.movesRemain >= -1 &&
+        data.managedBy is string && data.managedBy.size() <= 120 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidLicenseKey(data) {
+      return data.keys().hasAll([
+          'key', 'tier', 'movesTotal', 'movesRemain', 'status',
+          'note', 'createdAtIso', 'lastUsedAtIso', 'usageCount',
+          'managedBy', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'key', 'tier', 'movesTotal', 'movesRemain', 'status',
+          'note', 'createdAtIso', 'lastUsedAtIso', 'usageCount',
+          'managedBy', 'createdAt', 'updatedAt'
+        ]) &&
+        data.key is string && data.key.size() == 8 && data.key.matches('^M[A-Z0-9]{7}$') &&
+        data.tier is string && data.tier in ['temporary', 'premium'] &&
+        data.movesTotal is int && data.movesTotal >= -1 &&
+        data.movesRemain is int && data.movesRemain >= -1 &&
+        data.status is string && data.status in ['active', 'revoked', 'exhausted'] &&
+        data.note is string && data.note.size() <= 120 &&
+        data.createdAtIso is string && data.createdAtIso.size() <= 40 &&
+        data.lastUsedAtIso is string && data.lastUsedAtIso.size() <= 40 &&
+        data.usageCount is int && data.usageCount >= 0 &&
+        data.managedBy is string && data.managedBy.size() <= 120 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidDownloadConfig(data) {
+      return data.keys().hasAll([
+          'url', 'label', 'version', 'fileSize', 'notes',
+          'updatedAtIso', 'managedBy', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'url', 'label', 'version', 'fileSize', 'notes',
+          'updatedAtIso', 'managedBy', 'createdAt', 'updatedAt'
+        ]) &&
+        data.url is string && data.url.size() <= 500 &&
+        data.label is string && data.label.size() >= 1 && data.label.size() <= 60 &&
+        data.version is string && data.version.size() >= 1 && data.version.size() <= 24 &&
+        data.fileSize is string && data.fileSize.size() <= 40 &&
+        data.notes is string && data.notes.size() <= 280 &&
+        data.updatedAtIso is string && data.updatedAtIso.size() <= 40 &&
+        data.managedBy is string && data.managedBy.size() <= 120 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    // 4. Collections
+    match /admins/{uid} {
+      allow get: if isValidId(uid) && isAdmin() && uid == request.auth.uid;
+      allow list: if isEmailVerified() && resource.data.uid == request.auth.uid;
+      allow create: if isValidId(uid) && isBootstrappedAdmin() &&
+        uid == request.auth.uid &&
+        isValidAdminRecord(incoming()) &&
+        incoming().uid == uid &&
+        incoming().email == request.auth.token.email &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(uid) && isBootstrappedAdmin() &&
+        uid == request.auth.uid &&
+        isValidAdminRecord(incoming()) &&
+        incoming().uid == existing().uid &&
+        incoming().email == existing().email &&
+        incoming().role == existing().role &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['updatedAt']);
+      allow delete: if false;
+    }
+
+    match /users/{installId} {
+      allow get: if isValidId(installId) && isAdmin();
+      allow list: if isBootstrappedAdmin() && resource.data.managedBy == request.auth.token.email;
+      allow create: if isValidId(installId) && isAdmin() &&
+        isValidUserProfile(incoming()) &&
+        incoming().installId == installId &&
+        incoming().managedBy == 'ri96414693@gmail.com' &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(installId) && isAdmin() &&
+        isValidUserProfile(incoming()) &&
+        incoming().installId == existing().installId &&
+        incoming().managedBy == existing().managedBy &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'allowed', 'note', 'activeKey', 'tier',
+          'engineProvider', 'extensionVersion', 'userAgent',
+          'firstSeenAt', 'lastSeenAt', 'moveCount', 'movesRemain',
+          'updatedAt'
+        ]);
+      allow delete: if isValidId(installId) && isAdmin();
+    }
+
+    match /keys/{keyCode} {
+      allow get: if isValidId(keyCode) && isAdmin();
+      allow list: if isBootstrappedAdmin() && resource.data.managedBy == request.auth.token.email;
+      allow create: if isValidId(keyCode) && isAdmin() &&
+        isValidLicenseKey(incoming()) &&
+        incoming().key == keyCode &&
+        incoming().managedBy == 'ri96414693@gmail.com' &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(keyCode) && isAdmin() &&
+        isValidLicenseKey(incoming()) &&
+        incoming().key == existing().key &&
+        incoming().tier == existing().tier &&
+        incoming().managedBy == existing().managedBy &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().createdAtIso == existing().createdAtIso &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'movesTotal', 'movesRemain', 'status', 'note',
+          'lastUsedAtIso', 'usageCount', 'updatedAt'
+        ]);
+      allow delete: if isValidId(keyCode) && isAdmin();
+    }
+
+    match /config/{configId} {
+      allow get: if isValidId(configId) && configId == 'download' && isAdmin();
+      allow list: if isBootstrappedAdmin() && resource.data.managedBy == request.auth.token.email;
+      allow create: if isValidId(configId) && configId == 'download' && isAdmin() &&
+        isValidDownloadConfig(incoming()) &&
+        incoming().managedBy == 'ri96414693@gmail.com' &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(configId) && configId == 'download' && isAdmin() &&
+        isValidDownloadConfig(incoming()) &&
+        incoming().managedBy == existing().managedBy &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'url', 'label', 'version', 'fileSize', 'notes',
+          'updatedAtIso', 'updatedAt'
+        ]);
+      allow delete: if false;
+    }
+  }
+}

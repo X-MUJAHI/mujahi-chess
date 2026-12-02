@@ -12,6 +12,10 @@ import {
   Search,
   Trash2,
 } from 'lucide-react';
+import {
+  deleteLicenseKeyInFirestore,
+  upsertLicenseKeyInFirestore,
+} from '@/lib/firestore-sync';
 import type { KeyStatus, KeyTier, LicenseKeyRecord } from '@/lib/store';
 
 interface KeyStats {
@@ -40,7 +44,13 @@ function formatShortDate(iso: string | null): string {
   });
 }
 
-export default function AdminKeyManager({ onUnauthorized }: { onUnauthorized: () => void }) {
+export default function AdminKeyManager({
+  onUnauthorized,
+  cloudConnected = false,
+}: {
+  onUnauthorized: () => void;
+  cloudConnected?: boolean;
+}) {
   const [keys, setKeys] = useState<LicenseKeyRecord[]>([]);
   const [stats, setStats] = useState<KeyStats>({
     total: 0,
@@ -138,7 +148,13 @@ export default function AdminKeyManager({ onUnauthorized }: { onUnauthorized: ()
       }
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Failed to generate key');
-      setNewlyCreated(data.created || []);
+      const createdList: LicenseKeyRecord[] = data.created || [];
+      if (cloudConnected) {
+        for (const rec of createdList) {
+          await upsertLicenseKeyInFirestore(rec);
+        }
+      }
+      setNewlyCreated(createdList);
       setNote('');
       await loadKeys();
     } catch (err) {
@@ -166,6 +182,9 @@ export default function AdminKeyManager({ onUnauthorized }: { onUnauthorized: ()
       }
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Update failed');
+      if (cloudConnected && data.key) {
+        await upsertLicenseKeyInFirestore(data.key);
+      }
       await loadKeys();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to update key');
@@ -188,6 +207,9 @@ export default function AdminKeyManager({ onUnauthorized }: { onUnauthorized: ()
       }
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Delete failed');
+      if (cloudConnected) {
+        await deleteLicenseKeyInFirestore(keyCode);
+      }
       setPendingDelete(null);
       setNewlyCreated((prev) => prev.filter((item) => item.key !== keyCode));
       await loadKeys();

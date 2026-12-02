@@ -1,0 +1,39 @@
+{
+  "name": "mujahi-streamer-companion",
+  "version": "1.0.0",
+  "description": "OBS-invisible StreamerProof overlay and Mini-HUD companion for Mujahi Chess Assist",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron .",
+    "test": "node --test tests/*.test.js",
+    "build:win": "electron-builder --win portable nsis",
+    "build:mac": "electron-builder --mac dmg"
+  },
+  "build": {
+    "appId": "store.xndroid.mujahi.companion",
+    "productName": "Mujahi StreamerProof",
+    "files": [
+      "main.js",
+      "preload.js",
+      "src/**/*",
+      "renderer/**/*",
+      "package.json"
+    ],
+    "win": {
+      "target": [
+        "portable",
+        "nsis"
+      ]
+    },
+    "mac": {
+      "category": "public.app-category.utilities",
+      "target": [
+        "dmg"
+      ]
+    }
+  },
+  "devDependencies": {
+    "electron": "^35.1.5",
+    "electron-builder": "^25.1.8"
+  }
+}

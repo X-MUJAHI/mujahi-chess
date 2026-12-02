@@ -40,6 +40,112 @@ function waitForAutoPlayDelay(ms, signal) {
 }
 function log(msg) { console.log(`[ChessEngine] ${msg}`); }
 
+const PROFILE_SYNC_MIN_INTERVAL_MS = 60_000;
+let lastProfileSyncAt = 0;
+let pendingProfileMoveDelta = 0;
+
+function getInstallId() {
+    try {
+        const existing = String(localStorage.getItem('ch_install_id') || '').trim();
+        if (/^[a-zA-Z0-9_-]{8,64}$/.test(existing)) return existing;
+        let suffix = '';
+        if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+            suffix = crypto.randomUUID().replace(/-/g, '').slice(0, 20);
+        } else {
+            suffix = `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 12)}`;
+        }
+        const generated = `inst_${suffix}`;
+        localStorage.setItem('ch_install_id', generated);
+        return generated;
+    } catch (_) {
+        return `inst_${Date.now().toString(36)}`;
+    }
+}
+
+function isAccessBlocked() {
+    return Boolean(window.chessHelper?.accessBlocked);
+}
+
+function setAccessBlocked(blocked, reason = '') {
+    const next = Boolean(blocked);
+    try { localStorage.setItem('ch_access_blocked', next ? 'true' : 'false'); } catch (_) {}
+    if (window.chessHelper) window.chessHelper.accessBlocked = next;
+    if (next) {
+        if (turnCheckTimeout) { clearTimeout(turnCheckTimeout); turnCheckTimeout = null; }
+        if (scheduledFrame) { cancelAnimationFrame(scheduledFrame); scheduledFrame = 0; }
+        if (retryTimer) { clearTimeout(retryTimer); retryTimer = null; }
+        if (pendingAutoPlayDelayCancel) pendingAutoPlayDelayCancel();
+        if (activeAnalysisController) activeAnalysisController.abort();
+        if (softMistakesController) softMistakesController.abort();
+        if (superModeAuxController) superModeAuxController.abort();
+        softMistakesController = null;
+        superModeAuxController = null;
+        mujahiProvider?.cancelAll();
+        resetLocalEngineRuntime({ terminate: true, error: localEngineAbortError() });
+        analysisGeneration++;
+        activeAnalysisFen = '';
+        lastProcessedFen = '';
+        lastObservedFen = '';
+        window.clearAllArrows?.();
+        superModeClearBoardOverlay();
+        try {
+            if (typeof chrome !== 'undefined' && chrome.runtime?.sendMessage) {
+                chrome.runtime.sendMessage({ type: 'STREAMER_SYNC', state: { enabled: false, visible: false } }, () => {
+                    void chrome.runtime.lastError;
+                });
+            }
+        } catch (_) {}
+    }
+    window.chessHelperUi?.setAccessBlocked?.(next, getInstallId(), reason);
+    refreshSoftMistakesCard();
+    if (!next) {
+        scheduleTurnCheck();
+    }
+}
+
+function syncInstallProfile(moveDelta = 0, force = false) {
+    const safeDelta = Number.isFinite(Number(moveDelta)) ? Math.max(0, Math.floor(Number(moveDelta))) : 0;
+    pendingProfileMoveDelta += safeDelta;
+    const now = Date.now();
+    if (!force && pendingProfileMoveDelta < 5 && (now - lastProfileSyncAt) < PROFILE_SYNC_MIN_INTERVAL_MS) {
+        return Promise.resolve({ ok: true, skipped: true, allowed: !isAccessBlocked() });
+    }
+    const installId = getInstallId();
+    const deltaToSend = pendingProfileMoveDelta;
+    pendingProfileMoveDelta = 0;
+    lastProfileSyncAt = now;
+
+    if (typeof chrome === 'undefined' || !chrome.runtime?.sendMessage) {
+        return Promise.resolve({ ok: false, allowed: !isAccessBlocked() });
+    }
+    return new Promise((resolve) => {
+        try {
+            chrome.runtime.sendMessage({
+                type: 'EXTENSION_PROFILE_SYNC',
+                keyServerUrl: 'https://xndroid.store',
+                installId,
+                activeKey: getActiveLicenseKey(),
+                engineProvider: getEngineProvider(),
+                moveDelta: deltaToSend
+            }, (res) => {
+                const lastErr = chrome.runtime.lastError;
+                if (lastErr || !res) {
+                    resolve({ ok: false, allowed: !isAccessBlocked() });
+                    return;
+                }
+                if (res.allowed === false) {
+                    setAccessBlocked(true, res.reason || res.payload?.reason || 'Access disabled by administrator.');
+                } else if (res.ok && res.allowed === true && isAccessBlocked()) {
+                    setAccessBlocked(false);
+                }
+                resolve(res);
+            });
+        } catch (_) {
+            resolve({ ok: false, allowed: !isAccessBlocked() });
+        }
+    });
+}
+
 let countdownInterval = null;
 let hasShownExhaustModal = false;
 
@@ -177,6 +283,18 @@ function handleMujahiError(error) {
         return null;
     }
 
+    if (code === 'ACCESS_DISABLED') {
+        setAccessBlocked(true, message);
+        if (!hasShownMujahiError && window.showCustomModal) {
+            hasShownMujahiError = true;
+            window.showCustomModal(
+                'Access Disabled',
+                `${message}\n\nInstall ID: ${getInstallId()}`
+            );
+        }
+        return false;
+    }
+
     log(`MUJAHI error (${code || status || 'network'}): ${message}`);
     const isAuthError = ['LICENSE_KEY_REQUIRED', 'INVALID_KEY', 'MOVES_EXHAUSTED', 'DEPTH_LOCKED'].includes(code);
     const isCors = code === 'CORS_FORBIDDEN' || (status === 403 && !isAuthError);
@@ -211,7 +329,7 @@ function handleMujahiError(error) {
                     ? `${message}\n\nLower arrow depths to <= 7 or activate a Premium key in Get Moves.`
                     : `${message}\n\nEnter a valid M-key in Get Moves to continue using MUJAHI Cloud Stockfish 19.`;
             window.showCustomModal(title, body, 'Get Moves', () => {
-                document.getElementById('ch-btn-get-moves')?.click();
+                window.chessHelperUi?.openGetMoves?.();
             });
         } else {
             window.showCustomModal(
@@ -294,7 +412,6 @@ function startIframeLocalEngineHost() {
         localEngineFrame = null;
     }
     const frame = document.createElement('iframe');
-    frame.title = 'Chess Helper local Stockfish worker host';
     frame.setAttribute('aria-hidden', 'true');
     frame.tabIndex = -1;
     frame.style.cssText = 'position:fixed!important;width:1px!important;height:1px!important;left:-10000px!important;top:-10000px!important;border:0!important;opacity:0!important;pointer-events:none!important;';
@@ -723,8 +840,9 @@ function clearFenCache() {
 // --- FREEMIUM ---
 function updateMoveUI() {
     const isPremium = localStorage.getItem('ch_is_premium') === 'true';
-    const textEl = document.getElementById('ch-move-counter-text');
-    const keyDisplay = document.getElementById('ch-active-key-display');
+    const uiGet = id => window.chessHelperUi?.getEl?.(id) || null;
+    const textEl = uiGet('ch-move-counter-text');
+    const keyDisplay = uiGet('ch-active-key-display');
     let activeKey = localStorage.getItem('ch_active_key');
     if (!textEl) return;
     if (isPremium) {
@@ -733,8 +851,10 @@ function updateMoveUI() {
         if (keyDisplay) {
             if (activeKey) {
                 keyDisplay.style.display = 'flex';
-                document.getElementById('ch-active-key-name').innerText = activeKey;
-                document.getElementById('ch-active-key-moves').innerText = "∞";
+                const nameEl = uiGet('ch-active-key-name');
+                const movesEl = uiGet('ch-active-key-moves');
+                if (nameEl) nameEl.innerText = activeKey;
+                if (movesEl) movesEl.innerText = "∞";
             } else { keyDisplay.style.display = 'none'; }
         }
         return;
@@ -748,8 +868,10 @@ function updateMoveUI() {
     if (keyDisplay) {
         if (bonus > 0 && activeKey) {
             keyDisplay.style.display = 'flex';
-            document.getElementById('ch-active-key-name').innerText = activeKey;
-            document.getElementById('ch-active-key-moves').innerText = bonus;
+            const nameEl = uiGet('ch-active-key-name');
+            const movesEl = uiGet('ch-active-key-moves');
+            if (nameEl) nameEl.innerText = activeKey;
+            if (movesEl) movesEl.innerText = bonus;
         } else { keyDisplay.style.display = 'none'; }
     }
     if (cooldownStart > 0 && count >= 200 && bonus <= 0) {
@@ -777,6 +899,7 @@ function updateMoveUI() {
 }
 
 function checkFreemiumLimit() {
+    if (isAccessBlocked()) return false;
     const isPremium = localStorage.getItem('ch_is_premium') === 'true';
     if (isPremium) return true;
     const count = parseInt(localStorage.getItem('ch_move_count') || '0');
@@ -789,7 +912,7 @@ function checkFreemiumLimit() {
         if (window.showCustomModal && !hasShownExhaustModal) {
             hasShownExhaustModal = true;
             window.showCustomModal("Moves Exhausted", "You've used your 200 free moves! Wait 6 hours, get a free key by watching an ad, or unlock Premium.", "Get Moves", () => {
-                document.getElementById('ch-btn-get-moves').click();
+                window.chessHelperUi?.openGetMoves?.();
             });
         }
         return false;
@@ -798,14 +921,32 @@ function checkFreemiumLimit() {
 }
 
 async function recordMoveUsage() {
+    if (isAccessBlocked()) return;
     const isPremium = localStorage.getItem('ch_is_premium') === 'true';
     const activeKey = localStorage.getItem('ch_active_key');
     const count = parseInt(localStorage.getItem('ch_move_count') || '0');
+    const installId = getInstallId();
     // When using MUJAHI Cloud Stockfish, Render atomically verifies & deducts moves server-side
     // via /api/internal/authorize-engine and syncs remaining quota back via analysis.quota.
     if (!isPremium && activeKey && getEngineProvider() !== 'mujahi') {
-        try { fetch('https://xndroid.store/api/consume-move', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ key: activeKey }) }); }
-        catch (e) { console.error("Sync failed", e); }
+        try {
+            const res = await fetch('https://xndroid.store/api/consume-move', {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    'X-Install-Id': installId
+                },
+                body: JSON.stringify({ key: activeKey, installId })
+            });
+            const data = await res.json().catch(() => null);
+            if (res.status === 403 || data?.accessBlocked) {
+                setAccessBlocked(true, data?.error || 'Access disabled by administrator.');
+                return;
+            }
+        } catch (e) { console.error("Sync failed", e); }
+        syncInstallProfile(1, false);
+    } else if (getEngineProvider() !== 'mujahi') {
+        syncInstallProfile(1, false);
     }
     if (isPremium) return;
     if (count < 200) localStorage.setItem('ch_move_count', count + 1);
@@ -1196,7 +1337,7 @@ function buildSoftMistakeChip(cand, state) {
         }
         softMistakesSelectedMove = '';
         window.clearArrow?.('softMistake');
-        for (const chip of document.querySelectorAll('#chess-helper-root .ch-soft-mistake-chip')) chip.disabled = true;
+        for (const chip of (window.chessHelperUi?.queryAll?.('.ch-soft-mistake-chip') || [])) chip.disabled = true;
         try {
             await makeMove(cand.move);
         } finally {
@@ -1219,19 +1360,39 @@ function clearSoftMistakes() {
 
 function renderSoftMistakesState(state = softMistakesLastState) {
     softMistakesLastState = state;
-    const card = document.getElementById('ch-soft-mistakes-card');
-    const list = document.getElementById('ch-soft-mistakes-list');
-    const rangeLabel = document.getElementById('ch-soft-mistakes-range-label');
-    const findBtn = document.getElementById('ch-btn-find-soft-mistakes');
+    const uiGet = id => window.chessHelperUi?.getEl?.(id) || null;
+    const card = uiGet('ch-soft-mistakes-card');
+    const list = uiGet('ch-soft-mistakes-list');
+    const rangeLabel = uiGet('ch-soft-mistakes-range-label');
+    const findBtn = uiGet('ch-btn-find-soft-mistakes');
 
-    const dock = document.getElementById('ch-soft-mistakes-dock');
-    const dockList = document.getElementById('ch-dock-soft-mistakes-list');
-    const dockRangeLabel = document.getElementById('ch-dock-soft-mistakes-range');
-    const dockFindBtn = document.getElementById('ch-dock-find-soft-mistakes');
-    const dockClearBtn = document.getElementById('ch-dock-clear-soft-mistakes');
+    const dock = uiGet('ch-soft-mistakes-dock');
+    const dockList = uiGet('ch-dock-soft-mistakes-list');
+    const dockRangeLabel = uiGet('ch-dock-soft-mistakes-range');
+    const dockFindBtn = uiGet('ch-dock-find-soft-mistakes');
+    const dockClearBtn = uiGet('ch-dock-clear-soft-mistakes');
     if (!card && !dock) return;
 
+    if (isAccessBlocked()) {
+        if (card) card.style.display = 'none';
+        if (dock) dock.style.display = 'none';
+        return;
+    }
+
     const cfg = getSoftMistakesConfig();
+    const candidates = Array.isArray(state.candidates) ? state.candidates : [];
+    if (window.chessHelperStreamerState) {
+        window.chessHelperStreamerState.softMistakes = cfg.enabled ? {
+            status: state.status || '',
+            loading: Boolean(state.loading),
+            candidates: candidates.slice(0, 4).map(c => ({
+                move: c.move,
+                dropPawns: Number.isFinite(Number(c.dropPawns)) ? Number(c.dropPawns) : (Number(c.dropCp || 0) / 100),
+                evalPawns: Number.isFinite(Number(c.evalPawns)) ? Number(c.evalPawns) : (Number(c.evalCp || 0) / 100),
+            })),
+        } : null;
+        window.syncStreamerCompanion?.();
+    }
     if (!cfg.enabled) {
         if (card) card.style.display = 'none';
         if (dock) dock.style.display = 'none';
@@ -1241,10 +1402,9 @@ function renderSoftMistakesState(state = softMistakesLastState) {
     const minStr = (cfg.minDropCp / 100).toFixed(2);
     const maxStr = (cfg.maxDropCp / 100).toFixed(2);
     const rangeText = `−${minStr}..−${maxStr}${state.sourceLabel ? ` · ${state.sourceLabel}` : ''}`;
-    const candidates = Array.isArray(state.candidates) ? state.candidates : [];
 
     if (card) card.style.display = 'block';
-    if (dock) dock.style.display = 'block';
+    if (dock) dock.style.display = window.chessHelper?.streamerProof ? 'none' : 'block';
     if (rangeLabel) rangeLabel.textContent = rangeText;
     if (dockRangeLabel) dockRangeLabel.textContent = rangeText;
 
@@ -1338,7 +1498,8 @@ function fetchMujahiSoftMistakes(fen, cfg, signal) {
             maxDropCp: cfg.maxDropCp,
             maxResults: cfg.maxResults,
             timeoutMs: 30000,
-            licenseKey: getActiveLicenseKey()
+            licenseKey: getActiveLicenseKey(),
+            installId: getInstallId()
         }, (res) => {
             signal?.removeEventListener('abort', onAbort);
             if (settled || signal?.aborted) return;
@@ -1406,6 +1567,7 @@ async function runLocalWasmSoftMistakesWithRetry(fen, cfg, signal) {
 }
 
 async function findSoftMistakes() {
+    if (isAccessBlocked()) { refreshSoftMistakesCard(); return; }
     const cfg = getSoftMistakesConfig();
     if (!cfg.enabled) { refreshSoftMistakesCard(); return; }
     const fen = getFEN();
@@ -1443,7 +1605,7 @@ async function findSoftMistakes() {
                 };
             } catch (apiErr) {
                 if (apiErr?.name === 'AbortError' || controller.signal.aborted) return;
-                if (['LICENSE_KEY_REQUIRED', 'INVALID_KEY', 'MOVES_EXHAUSTED'].includes(apiErr?.code)) {
+                if (['LICENSE_KEY_REQUIRED', 'INVALID_KEY', 'MOVES_EXHAUSTED', 'ACCESS_DISABLED'].includes(apiErr?.code)) {
                     handleMujahiError(apiErr);
                     throw apiErr;
                 }
@@ -1501,6 +1663,7 @@ async function findSoftMistakes() {
 }
 
 async function fetchEngineBestMove(fen, depth, signal = null) {
+    if (isAccessBlocked()) return false;
     const provider = getEngineProvider();
     const cacheKey = `${provider}|${fen}|${depth}`;
     if (fenCache.has(cacheKey)) {
@@ -1647,6 +1810,7 @@ function setEngineProvider(provider) {
 }
 
 async function fetchDatabaseBestMove(fen, signal = null) {
+    if (isAccessBlocked()) return false;
     if (lichessFenCache.has(fen)) return lichessFenCache.get(fen);
     if (databaseInFlight.has(fen)) return databaseInFlight.get(fen);
     const request = (async () => {
@@ -2010,6 +2174,7 @@ function addSuperEvalSparkline(hud, sessionItems, myColor) {
     hud.appendChild(wrap);
 }
 function superModeClearBoardOverlay() {
+    window.chessHelperUi?.clearSuperModeLayer?.();
     if (superModeBoardOverlay?.isConnected) superModeBoardOverlay.remove();
     superModeBoardOverlay = null;
     superModeOverlayBoard = null;
@@ -2017,17 +2182,13 @@ function superModeClearBoardOverlay() {
 }
 function superModeGetOverlay(board) {
     if (!board) return null;
-    if (superModeOverlayBoard !== board || !superModeBoardOverlay?.isConnected) {
-        superModeClearBoardOverlay();
-        if (getComputedStyle(board).position === 'static') board.style.position = 'relative';
-        const overlay = document.createElement('div');
-        overlay.className = 'ch-super-board-overlay';
-        overlay.setAttribute('aria-hidden', 'true');
-        board.appendChild(overlay);
-        superModeBoardOverlay = overlay;
+    const sharedLayer = window.chessHelperUi?.getSuperModeLayer?.(board);
+    if (sharedLayer) {
+        superModeBoardOverlay = sharedLayer;
         superModeOverlayBoard = board;
+        return sharedLayer;
     }
-    return superModeBoardOverlay;
+    return null;
 }
 function superModeSquarePosition(square, flipped) {
     const file = 'abcdefgh'.indexOf(square?.[0]);
@@ -2058,9 +2219,17 @@ function addSuperSquareMark(parent, square, flipped, className, text = '') {
     parent.appendChild(cell);
 }
 function renderSuperModeBoard(fen = superModeCurrentFen) {
+    if (isAccessBlocked()) {
+        superModeClearBoardOverlay();
+        return;
+    }
     const cfg = getSuperModeConfig();
     if (!cfg.enabled || !fen || !Object.values(cfg.features).some(Boolean)) {
         superModeClearBoardOverlay();
+        if (window.chessHelperStreamerState) {
+            window.chessHelperStreamerState.superMode = null;
+            window.syncStreamerCompanion?.();
+        }
         return;
     }
     const boardEl = getBoard();
@@ -2091,6 +2260,35 @@ function renderSuperModeBoard(fen = superModeCurrentFen) {
         tablebase: [superModeApiData.tablebase?.category, superModeApiData.tablebase?.dtz, superModeApiData.tablebase?.message],
         review: superModeSessionReview
     });
+    if (window.chessHelper?.streamerProof) {
+        superModeClearBoardOverlay();
+        const local = summarizeSuperModePosition(fen);
+        const evalSource = displayedAnalysis && Number.isFinite(displayedAnalysis.evaluation) ? displayedAnalysis : superModeLastEval;
+        const winSource = (displayedAnalysis && (Number.isFinite(displayedAnalysis.evaluation) || displayedAnalysis.mate !== null)) ? displayedAnalysis : superModeLastEval;
+        const whiteWin = computeWhiteWinPercent(winSource);
+        const ponderUci = (f.ponderArrow && activeAnalysis) ? (activeAnalysis.ponder || pvList[1] || '') : '';
+        if (window.chessHelperStreamerState && local) {
+            window.chessHelperStreamerState.superMode = {
+                hudCorner: opts.hudCorner,
+                hudCompact: opts.hudCompact,
+                evalBar: Boolean(f.evaluation),
+                evaluation: Number.isFinite(evalSource?.evaluation) ? evalSource.evaluation : null,
+                depth: evalSource?.depth || null,
+                mate: (f.mate && activeAnalysis && activeAnalysis.mate !== null) ? activeAnalysis.mate : null,
+                winPercent: (f.winChance && whiteWin !== null) ? Math.round(local.myColor === 'w' ? whiteWin : 100 - whiteWin) : null,
+                ponder: /^[a-h][1-8][a-h][1-8][qrbn]?$/.test(ponderUci) ? ponderUci : '',
+                pv: f.pvLine ? pvList.slice(0, opts.pvPlies) : [],
+                hanging: f.hanging ? local.hanging.map(p => p.square) : [],
+                attacked: f.threats ? local.attacked.map(p => p.square) : [],
+                center: f.activity ? local.centerControlledSquares : [],
+                opponentBest: (f.opponentBestMove && opponentMove?.move) ? opponentMove.move : '',
+                blunder: (f.blunders && moveEvent?.kind === 'blunder') ? moveEvent : null,
+                materialDiff: f.material ? (local.material[local.myColor] - local.material[local.myColor === 'w' ? 'b' : 'w']) : null,
+            };
+            window.syncStreamerCompanion?.();
+        }
+        return;
+    }
     if (superModeOverlayBoard === boardEl && superModeBoardOverlay?.isConnected && superModeOverlayRenderKey === renderKey) return;
     const local = summarizeSuperModePosition(fen);
     if (!local) return;
@@ -2409,6 +2607,12 @@ function reviewSuperModeSession() {
     renderSuperModeBoard(superModeCurrentFen);
 }
 function refreshSuperMode() {
+    if (isAccessBlocked()) {
+        superModeClearBoardOverlay();
+        if (superModeAuxController) superModeAuxController.abort();
+        superModeAuxController = null; superModeAuxKey = '';
+        return;
+    }
     const cfg = getSuperModeConfig();
     if (!cfg.enabled) {
         superModeClearBoardOverlay();
@@ -2437,7 +2641,7 @@ function refreshSuperMode() {
 function dispatchPointer(type, elem, coords) { elem.dispatchEvent(new PointerEvent(type, { bubbles: true, cancelable: true, view: window, clientX: coords.x, clientY: coords.y, buttons: 1, pointerId: 1, isPrimary: true, width: 1, height: 1, pressure: 0.5 })); }
 
 async function makeMove(move) {
-    if (!move) return;
+    if (!move || isAccessBlocked()) return;
     const board = getBoard();
     if (!board) return;
     const fromSq = move.substring(0, 2);
@@ -2451,7 +2655,7 @@ async function makeMove(move) {
     const startCoords = { x: fromRect.centerX, y: fromRect.centerY };
     const endCoords = { x: toRect.centerX, y: toRect.centerY };
     const hitEl = document.elementFromPoint(startCoords.x, startCoords.y);
-    const targetEl = (hitEl && !hitEl.closest?.('#chess-helper-root'))
+    const targetEl = (hitEl && !window.chessHelperUi?.isUiHost?.(hitEl))
         ? hitEl
         : (getPieceElementOnSquare(fromSq) || board);
     dispatchPointer('pointerdown', targetEl, startCoords);
@@ -2497,7 +2701,7 @@ let lastUsageRecordedFen = '';
 let extensionMutationPending = false;
 
 function scheduleTurnCheck() {
-    if (document.hidden || !window.chessHelper?.masterToggle) return;
+    if (document.hidden || isAccessBlocked() || !window.chessHelper?.masterToggle) return;
     if (scheduledFrame) return;
     scheduledFrame = requestAnimationFrame(() => {
         scheduledFrame = 0;
@@ -2505,10 +2709,18 @@ function scheduleTurnCheck() {
         turnCheckTimeout = setTimeout(() => { turnCheckTimeout = null; checkTurnAndPlay(); }, 90);
     });
 }
+function isOwnExtensionNode(node) {
+    if (!node || node.nodeType !== 1) return false;
+    return Boolean(
+        window.chessHelperUi?.isUiHost?.(node) ||
+        window.chessHelperUi?.isBoardOverlayHost?.(node) ||
+        node === localEngineFrame
+    );
+}
 function isExtensionMutation(record) {
     const nodes = [...record.addedNodes, ...record.removedNodes];
-    if (nodes.length && nodes.every(node => node.nodeType === 1 && (node.matches?.('.ch-arrow-svg, .ch-highlight, .ch-super-board-overlay, #chess-helper-root') || node.closest?.('#chess-helper-root, .ch-super-board-overlay')))) return true;
-    return record.target?.closest?.('#chess-helper-root, .ch-arrow-svg, .ch-highlight, .ch-super-board-overlay') || false;
+    if (nodes.length && nodes.every(isOwnExtensionNode)) return true;
+    return isOwnExtensionNode(record.target);
 }
 function attachBoardObserver() {
     const board = getBoard();
@@ -2533,7 +2745,7 @@ function attachBoardObserver() {
 
 async function checkTurnAndPlay() {
     if (document.hidden) return;
-    if (window.chessHelper && window.chessHelper.masterToggle === false) {
+    if (isAccessBlocked() || (window.chessHelper && window.chessHelper.masterToggle === false)) {
         if (activeAnalysisController) activeAnalysisController.abort();
         if (softMistakesController) softMistakesController.abort();
         softMistakesController = null;
@@ -2541,6 +2753,7 @@ async function checkTurnAndPlay() {
         lastObservedFen = '';
         activeAnalysisFen = '';
         if (window.clearAllArrows) window.clearAllArrows();
+        superModeClearBoardOverlay();
         refreshSoftMistakesCard();
         return;
     }
@@ -2558,6 +2771,7 @@ async function checkTurnAndPlay() {
         mujahiProvider?.setActivePosition(fen);
         activeAnalysisFen = '';
         if (retryTimer) { clearTimeout(retryTimer); retryTimer = null; }
+        window.syncStreamerCompanion?.(true);
     }
 
     const activeColor = fen.split(' ')[1], myColor = getMyColor();
@@ -2689,7 +2903,7 @@ async function checkTurnAndPlay() {
 }
 
 function onVisibilityChange() {
-    document.documentElement.classList.toggle('chess-helper-tab-hidden', document.hidden);
+    window.chessHelperUi?.setTabHidden?.(document.hidden);
     if (document.hidden) {
         if (turnCheckTimeout) { clearTimeout(turnCheckTimeout); turnCheckTimeout = null; }
         if (scheduledFrame) { cancelAnimationFrame(scheduledFrame); scheduledFrame = 0; }
@@ -2702,23 +2916,34 @@ function onVisibilityChange() {
         lastProcessedFen = '';
         lastObservedFen = '';
         if (retryTimer) { clearTimeout(retryTimer); retryTimer = null; }
-    } else { scheduleTurnCheck(); }
+        window.syncStreamerCompanion?.(true);
+        if (pendingProfileMoveDelta > 0) syncInstallProfile(0, true);
+    } else {
+        window.syncStreamerCompanion?.(true);
+        scheduleTurnCheck();
+    }
 }
 document.addEventListener('visibilitychange', onVisibilityChange);
+getInstallId();
+syncInstallProfile(0, true);
+setInterval(() => { syncInstallProfile(0, false); }, 5 * 60 * 1000);
 attachBoardObserver();
 // Low-frequency recovery check handles Chess.com board replacement without polling every 2 seconds.
-watchdogInterval = setInterval(() => { if (document.hidden) return; const board = getBoard(); if (board && board !== observedBoard) attachBoardObserver(); scheduleTurnCheck(); }, 5000);
+watchdogInterval = setInterval(() => { if (document.hidden || isAccessBlocked()) return; const board = getBoard(); if (board && board !== observedBoard) attachBoardObserver(); scheduleTurnCheck(); }, 5000);
 
 window.chessHelperEngine = {
-    triggerAutoPlay: () => { lastProcessedFen = ""; scheduleTurnCheck(); },
+    triggerAutoPlay: () => { if (isAccessBlocked()) return; lastProcessedFen = ""; scheduleTurnCheck(); },
     setAutoPlay: enabled => {
         autoPlayEpoch++;
         window.chessHelper.autoPlay = !!enabled;
         if (!enabled && pendingAutoPlayDelayCancel) pendingAutoPlayDelayCancel();
-        if (enabled) { lastProcessedFen = ''; scheduleTurnCheck(); }
+        if (enabled && !isAccessBlocked()) { lastProcessedFen = ''; scheduleTurnCheck(); }
     },
     updateMoveUI: updateMoveUI,
     getFEN: getFEN,
+    getInstallId: getInstallId,
+    setAccessBlocked: setAccessBlocked,
+    syncInstallProfile: syncInstallProfile,
     fetchEngineBestMove: fetchEngineBestMove,
     fetchDatabaseBestMove: fetchDatabaseBestMove,
     setEngineProvider: setEngineProvider,

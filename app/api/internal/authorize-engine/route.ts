@@ -52,6 +52,7 @@ export async function POST(req: NextRequest) {
       requestedMaxDepth?: unknown;
       feature?: unknown;
       charge?: unknown;
+      installId?: unknown;
     } | null;
 
     if (!body || typeof body !== 'object') {
@@ -63,6 +64,10 @@ export async function POST(req: NextRequest) {
 
     const key = typeof body.key === 'string' ? body.key : '';
     const fen = typeof body.fen === 'string' ? body.fen : '';
+    const installId =
+      (typeof body.installId === 'string' ? body.installId : '') ||
+      req.headers.get('x-install-id') ||
+      '';
     const feature: EngineFeature = body.feature === 'soft-mistakes' ? 'soft-mistakes' : 'analyze';
     const charge = body.charge !== false;
     const requestedMaxDepth =
@@ -76,6 +81,7 @@ export async function POST(req: NextRequest) {
       requestedMaxDepth,
       feature,
       charge,
+      installId,
     });
 
     return NextResponse.json(result, { status: result.status });

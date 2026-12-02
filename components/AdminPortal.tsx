@@ -3,8 +3,11 @@
 import { useCallback, useEffect, useState } from 'react';
 import Link from 'next/link';
 import { motion } from 'motion/react';
+import { onAuthStateChanged, type User } from 'firebase/auth';
 import {
   ArrowLeft,
+  Cloud,
+  CloudOff,
   Crown,
   Download,
   Eye,
@@ -14,17 +17,33 @@ import {
   Lock,
   LogOut,
   Menu,
+  RefreshCw,
   Terminal,
+  Users,
   X,
 } from 'lucide-react';
+import { getFirebaseAuth, testConnection } from '@/lib/firebase';
+import {
+  ADMIN_EMAIL,
+  ensureAdminDoc,
+  fetchAllFromFirestore,
+  signInGoogleAdmin,
+  signOutGoogleAdmin,
+  upsertDownloadConfigInFirestore,
+  upsertLicenseKeyInFirestore,
+  upsertUserProfileInFirestore,
+} from '@/lib/firestore-sync';
+import type { StoreData } from '@/lib/store';
 import AdminDownloadEditor from './AdminDownloadEditor';
 import AdminKeyManager from './AdminKeyManager';
+import AdminUserManager from './AdminUserManager';
 import LiveApiConsole from './LiveApiConsole';
 import RepoExplorer, { RepoFileEntry } from './RepoExplorer';
 
-type AdminTab = 'keys' | 'download' | 'console' | 'repo';
+type AdminTab = 'users' | 'keys' | 'download' | 'console' | 'repo';
 
 const TAB_ITEMS: { id: AdminTab; label: string; icon: typeof KeyRound }[] = [
+  { id: 'users', label: 'User Profiles', icon: Users },
   { id: 'keys', label: 'License Keys', icon: KeyRound },
   { id: 'download', label: 'Download Link', icon: Download },
   { id: 'console', label: 'Live API Console', icon: Terminal },
@@ -38,7 +57,11 @@ export default function AdminPortal({ initialAuthenticated }: { initialAuthentic
   const [signingIn, setSigningIn] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
 
-  const [activeTab, setActiveTab] = useState<AdminTab>('keys');
+  const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
+  const [syncingCloud, setSyncingCloud] = useState(false);
+  const [cloudError, setCloudError] = useState<string | null>(null);
+
+  const [activeTab, setActiveTab] = useState<AdminTab>('users');
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
 
   const [repoFiles, setRepoFiles] = useState<RepoFileEntry[]>([]);
@@ -46,12 +69,81 @@ export default function AdminPortal({ initialAuthenticated }: { initialAuthentic
   const [repoLoadedOnce, setRepoLoadedOnce] = useState(false);
   const repoLoading = authenticated && activeTab === 'repo' && !repoLoadedOnce && !repoError;
 
+  const cloudConnected = Boolean(
+    firebaseUser && firebaseUser.email === ADMIN_EMAIL && firebaseUser.emailVerified
+  );
+
   const handleUnauthorized = useCallback(() => {
     setAuthenticated(false);
     setRepoLoadedOnce(false);
     setRepoFiles([]);
     setAuthError('Your admin session expired. Sign in again to continue.');
   }, []);
+
+  const syncWithFirestoreAndServer = useCallback(async () => {
+    const user = getFirebaseAuth().currentUser;
+    if (!user || user.email !== ADMIN_EMAIL || !user.emailVerified) return;
+    setSyncingCloud(true);
+    setCloudError(null);
+    try {
+      await ensureAdminDoc(user);
+      const remoteSnapshot = await fetchAllFromFirestore();
+      const res = await fetch('/api/admin/sync', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'MujahiAdmin',
+        },
+        body: JSON.stringify(remoteSnapshot),
+      });
+      if (res.status === 401) {
+        handleUnauthorized();
+        return;
+      }
+      if (!res.ok) {
+        throw new Error('Failed to reconcile server store with Firestore');
+      }
+      const merged = (await res.json()) as StoreData;
+
+      for (const u of merged.users || []) {
+        await upsertUserProfileInFirestore(u);
+      }
+      for (const k of merged.keys || []) {
+        await upsertLicenseKeyInFirestore(k);
+      }
+      if (merged.downloadConfig) {
+        await upsertDownloadConfigInFirestore(merged.downloadConfig);
+      }
+    } catch (err) {
+      setCloudError(err instanceof Error ? err.message : 'Cloud sync warning');
+    } finally {
+      setSyncingCloud(false);
+    }
+  }, [handleUnauthorized]);
+
+  useEffect(() => {
+    testConnection();
+    const unsub = onAuthStateChanged(getFirebaseAuth(), (user) => {
+      if (user && user.email === ADMIN_EMAIL && user.emailVerified) {
+        setFirebaseUser(user);
+        setCloudError(null);
+      } else {
+        setFirebaseUser(null);
+      }
+    });
+    return () => unsub();
+  }, []);
+
+  useEffect(() => {
+    if (!authenticated || !cloudConnected) return;
+    let active = true;
+    Promise.resolve().then(() => {
+      if (active) void syncWithFirestoreAndServer();
+    });
+    return () => {
+      active = false;
+    };
+  }, [authenticated, cloudConnected, syncWithFirestoreAndServer]);
 
   useEffect(() => {
     if (!authenticated || activeTab !== 'repo' || repoLoadedOnce) return;
@@ -81,6 +173,20 @@ export default function AdminPortal({ initialAuthenticated }: { initialAuthentic
       active = false;
     };
   }, [authenticated, activeTab, repoLoadedOnce, handleUnauthorized]);
+
+  const handleConnectGoogleCloud = async () => {
+    setCloudError(null);
+    setSyncingCloud(true);
+    try {
+      const user = await signInGoogleAdmin();
+      setFirebaseUser(user);
+      await syncWithFirestoreAndServer();
+    } catch (err) {
+      setCloudError(err instanceof Error ? err.message : 'Google Sign-In failed.');
+    } finally {
+      setSyncingCloud(false);
+    }
+  };
 
   const handleSignIn = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -119,7 +225,13 @@ export default function AdminPortal({ initialAuthenticated }: { initialAuthentic
     } catch {
       // Clear local UI state regardless
     }
+    try {
+      await signOutGoogleAdmin();
+    } catch {
+      // Ignore firebase signout failures
+    }
     setAuthenticated(false);
+    setFirebaseUser(null);
     setRepoLoadedOnce(false);
     setRepoFiles([]);
     setPassword('');
@@ -237,6 +349,37 @@ export default function AdminPortal({ initialAuthenticated }: { initialAuthentic
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
+            {cloudConnected ? (
+              <button
+                type="button"
+                onClick={syncWithFirestoreAndServer}
+                disabled={syncingCloud}
+                title={`Cloud Sync active (${ADMIN_EMAIL})`}
+                className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border border-[#81B64C]/35 bg-[#81B64C]/12 px-2.5 text-xs font-medium text-[#A3D160] hover:bg-[#81B64C]/20 disabled:opacity-60 whitespace-nowrap"
+              >
+                {syncingCloud ? (
+                  <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Cloud className="h-3.5 w-3.5" />
+                )}
+                <span className="hidden md:inline">
+                  {syncingCloud ? 'Syncing…' : 'Cloud Synced'}
+                </span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={handleConnectGoogleCloud}
+                disabled={syncingCloud}
+                title="Connect Google account for persistent Firestore cloud storage"
+                className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border border-[#F59E0B]/40 bg-[#F59E0B]/12 px-2.5 text-xs font-medium text-[#FDE68A] hover:bg-[#F59E0B]/20 disabled:opacity-60 whitespace-nowrap"
+              >
+                <CloudOff className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">
+                  {syncingCloud ? 'Connecting…' : 'Connect Cloud DB'}
+                </span>
+              </button>
+            )}
             <Link
               href="/"
               className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-white/10 bg-white/5 px-3 text-xs font-medium text-[#E4E4E7] hover:bg-white/10 hover:text-white whitespace-nowrap"
@@ -288,6 +431,12 @@ export default function AdminPortal({ initialAuthenticated }: { initialAuthentic
               );
             })}
           </nav>
+
+          {cloudError && (
+            <div className="mt-4 rounded-xl border border-[#F87171]/35 bg-[#F87171]/10 p-3 text-[11px] text-[#FECACA]">
+              {cloudError}
+            </div>
+          )}
         </aside>
 
         <main className="flex-1 min-w-0 p-4 sm:p-6 lg:p-8">
@@ -298,9 +447,23 @@ export default function AdminPortal({ initialAuthenticated }: { initialAuthentic
               animate={{ opacity: 1, y: 0 }}
               transition={{ duration: 0.16 }}
             >
-              {activeTab === 'keys' && <AdminKeyManager onUnauthorized={handleUnauthorized} />}
+              {activeTab === 'users' && (
+                <AdminUserManager
+                  onUnauthorized={handleUnauthorized}
+                  cloudConnected={cloudConnected}
+                />
+              )}
+              {activeTab === 'keys' && (
+                <AdminKeyManager
+                  onUnauthorized={handleUnauthorized}
+                  cloudConnected={cloudConnected}
+                />
+              )}
               {activeTab === 'download' && (
-                <AdminDownloadEditor onUnauthorized={handleUnauthorized} />
+                <AdminDownloadEditor
+                  onUnauthorized={handleUnauthorized}
+                  cloudConnected={cloudConnected}
+                />
               )}
               {activeTab === 'console' && <LiveApiConsole />}
               {activeTab === 'repo' && (

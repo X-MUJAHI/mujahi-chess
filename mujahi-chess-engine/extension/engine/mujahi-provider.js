@@ -195,6 +195,7 @@
               type: 'MUJAHI_WARM_KEY',
               baseUrl: this.baseUrl,
               licenseKey: key,
+              installId: this._resolveInstallId(),
               force,
             },
             () => {
@@ -215,6 +216,17 @@
         }
         if (typeof localStorage !== 'undefined') {
           return String(localStorage.getItem('ch_active_key') || '').trim().toUpperCase();
+        }
+      } catch {
+        // Ignore storage access failures
+      }
+      return '';
+    }
+
+    _resolveInstallId() {
+      try {
+        if (typeof localStorage !== 'undefined') {
+          return String(localStorage.getItem('ch_install_id') || '').trim();
         }
       } catch {
         // Ignore storage access failures
@@ -457,6 +469,7 @@
               timeoutMs: this.timeoutMs,
               clientSessionId: this.clientSessionId,
               licenseKey: this._resolveLicenseKey(),
+              installId: this._resolveInstallId(),
             },
             (response) => {
               const lastErr = chrome.runtime.lastError;
@@ -584,6 +597,7 @@
             timeoutMs: this.timeoutMs,
             clientSessionId: this.clientSessionId,
             licenseKey: this._resolveLicenseKey(),
+            installId: this._resolveInstallId(),
           });
         } catch {
           finishedCleanly = true;

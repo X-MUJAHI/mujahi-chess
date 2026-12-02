@@ -1,6 +1,8 @@
 # Dependencies
 node_modules/
 api/node_modules/
+companion/node_modules/
+companion/dist/
 
 # Environment files
 .env

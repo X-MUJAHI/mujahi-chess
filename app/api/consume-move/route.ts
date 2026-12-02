@@ -4,7 +4,7 @@ import { consumeMoveForExtension } from '@/lib/store';
 const CORS_HEADERS = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Methods': 'POST, OPTIONS',
-  'Access-Control-Allow-Headers': 'Content-Type',
+  'Access-Control-Allow-Headers': 'Content-Type, X-Install-Id',
 };
 
 export async function OPTIONS() {
@@ -13,11 +13,15 @@ export async function OPTIONS() {
 
 export async function POST(req: NextRequest) {
   try {
-    const body = (await req.json().catch(() => null)) as { key?: unknown } | null;
+    const body = (await req.json().catch(() => null)) as { key?: unknown; installId?: unknown } | null;
     const rawKey = typeof body?.key === 'string' ? body.key : '';
-    const result = await consumeMoveForExtension(rawKey);
+    const rawInstallId =
+      (typeof body?.installId === 'string' ? body.installId : '') ||
+      req.headers.get('x-install-id') ||
+      '';
+    const result = await consumeMoveForExtension(rawKey, rawInstallId);
     return NextResponse.json(result, {
-      status: result.ok ? 200 : 400,
+      status: result.ok ? 200 : result.accessBlocked ? 403 : 400,
       headers: CORS_HEADERS,
     });
   } catch {
