@@ -251,9 +251,71 @@ function validateSoftMistakesBody(config) {
   };
 }
 
+const ALLOWED_SAC_FINDER_FIELDS = new Set([
+  'fen',
+  'maxDropCp',
+  'minAdvantageCp',
+  'maxResults',
+  'timeoutMs',
+]);
+
+function validateSacrificesBody(config) {
+  return (req, res, next) => {
+    try {
+      const body = req.body;
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        throw new ValidationError('Request body must be a JSON object.', 'INVALID_BODY');
+      }
+
+      for (const key of Object.keys(body)) {
+        if (!ALLOWED_SAC_FINDER_FIELDS.has(key)) {
+          throw new ValidationError(
+            `Unsupported parameter "${key}". Allowed parameters: fen, maxDropCp, minAdvantageCp, maxResults, timeoutMs.`,
+            'UNSUPPORTED_PARAMETER'
+          );
+        }
+      }
+
+      const fenResult = validateFen(body.fen);
+      if (!fenResult.valid) {
+        throw new ValidationError(fenResult.error, 'INVALID_FEN');
+      }
+
+      const maxDropCp = body.maxDropCp === undefined ? 15 : Number(body.maxDropCp);
+      const minAdvantageCp = body.minAdvantageCp === undefined ? 35 : Number(body.minAdvantageCp);
+      const maxResults = body.maxResults === undefined ? 4 : Number(body.maxResults);
+
+      if (!Number.isInteger(maxDropCp) || maxDropCp < 0 || maxDropCp > 100) {
+        throw new ValidationError('"maxDropCp" must be an integer between 0 and 100.', 'INVALID_RANGE');
+      }
+      if (!Number.isInteger(minAdvantageCp) || minAdvantageCp < 0 || minAdvantageCp > 500) {
+        throw new ValidationError('"minAdvantageCp" must be an integer between 0 and 500.', 'INVALID_RANGE');
+      }
+      if (!Number.isInteger(maxResults) || maxResults < 1 || maxResults > 6) {
+        throw new ValidationError('"maxResults" must be an integer between 1 and 6.', 'INVALID_COUNT');
+      }
+
+      const timeoutMs = parseTimeoutMs(body.timeoutMs, config);
+
+      req.validatedSacrifices = {
+        fen: fenResult.fen,
+        sideToMove: fenResult.sideToMove,
+        maxDropCp,
+        minAdvantageCp,
+        maxResults,
+        timeoutMs,
+      };
+      next();
+    } catch (err) {
+      next(err);
+    }
+  };
+}
+
 module.exports = {
   ValidationError,
   validateAnalyzeBody,
   validateAnalyzeQuery,
   validateSoftMistakesBody,
+  validateSacrificesBody,
 };

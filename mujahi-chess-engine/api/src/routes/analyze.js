@@ -5,9 +5,11 @@ const {
   validateAnalyzeBody,
   validateAnalyzeQuery,
   validateSoftMistakesBody,
+  validateSacrificesBody,
 } = require('../middleware/validation');
 const { createLicenseMiddleware } = require('../middleware/license-auth');
 const { runSoftMistakeScan } = require('../utils/soft-mistakes');
+const { runSacFinderScan } = require('../utils/sacrifices');
 
 function formatSseEvent(event, data) {
   return `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
@@ -241,6 +243,78 @@ function createAnalyzeRouter(engineManager, requestQueue, config, licenseAuth = 
       res.off('close', onClose);
     }
   });
+
+  // On-demand sacrifice finder scan (SEE hanging piece check -> searchmoves verification @ depth 10)
+  router.post(
+    '/sacrifices',
+    validateSacrificesBody(config),
+    requireEngineLicense('sac-finder'),
+    async (req, res, next) => {
+      const abortController = new AbortController();
+      const onClose = () => {
+        if (!res.writableEnded) {
+          abortController.abort();
+        }
+      };
+      res.on('close', onClose);
+
+      try {
+        const { fen, sideToMove, maxDropCp, minAdvantageCp, maxResults, timeoutMs } =
+          req.validatedSacrifices;
+        const maxAllowed = req.engineAuth?.maxAllowedDepth || config.engine.maxDepth;
+        const stage2Depth = Math.min(10, config.engine.maxDepth, maxAllowed);
+        const stage1Depth = Math.min(8, stage2Depth);
+
+        const scan = await requestQueue.enqueueTask({
+          timeoutMs,
+          signal: abortController.signal,
+          task: ({ engineManager: em, timeoutMs: effectiveTimeout }) =>
+            runSacFinderScan({
+              fen,
+              sideToMove,
+              maxDropCp,
+              minAdvantageCp,
+              maxResults,
+              stage1Depth,
+              stage2Depth,
+              runMultiPv: ({ targetDepth, multiPv, searchMoves }) =>
+                em.analyzeMultiPv({
+                  fen,
+                  sideToMove,
+                  targetDepth,
+                  multiPv,
+                  searchMoves,
+                  timeoutMs: effectiveTimeout,
+                  signal: abortController.signal,
+                }),
+            }),
+        });
+
+        if (res.writableEnded || abortController.signal.aborted) return;
+
+        const status = engineManager.getStatus();
+        res.json({
+          success: true,
+          engine: config.pinnedStockfish.brandName,
+          version: status.version,
+          tag: status.pinnedTag,
+          fen,
+          sideToMove,
+          maxDropCp,
+          minAdvantageCp,
+          maxResults,
+          ...scan,
+          ...(req.engineAuth ? { quota: req.engineAuth } : {}),
+        });
+      } catch (err) {
+        if (!res.writableEnded && !abortController.signal.aborted) {
+          next(err);
+        }
+      } finally {
+        res.off('close', onClose);
+      }
+    }
+  );
 
   return router;
 }

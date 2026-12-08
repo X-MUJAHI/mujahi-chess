@@ -77,8 +77,10 @@ function setAccessBlocked(blocked, reason = '') {
         if (pendingAutoPlayDelayCancel) pendingAutoPlayDelayCancel();
         if (activeAnalysisController) activeAnalysisController.abort();
         if (softMistakesController) softMistakesController.abort();
+        if (sacFinderController) sacFinderController.abort();
         if (superModeAuxController) superModeAuxController.abort();
         softMistakesController = null;
+        sacFinderController = null;
         superModeAuxController = null;
         mujahiProvider?.cancelAll();
         resetLocalEngineRuntime({ terminate: true, error: localEngineAbortError() });
@@ -98,6 +100,7 @@ function setAccessBlocked(blocked, reason = '') {
     }
     window.chessHelperUi?.setAccessBlocked?.(next, getInstallId(), reason);
     refreshSoftMistakesCard();
+    refreshSacFinderCard();
     if (!next) {
         scheduleTurnCheck();
     }
@@ -161,6 +164,11 @@ let softMistakesController = null;
 let softMistakesCurrentFen = '';
 let softMistakesSelectedMove = '';
 let softMistakesLastState = { fen: '', status: 'Click Find when you want mild mistakes', candidates: [], sourceLabel: '' };
+const sacFinderCache = new Map();
+let sacFinderController = null;
+let sacFinderCurrentFen = '';
+let sacFinderSelectedMove = '';
+let sacFinderLastState = { fen: '', status: 'Click Find to scan sacrifice moves', candidates: [], sourceLabel: '' };
 function setBoundedCache(cache, key, value, limit = 300) { cache.delete(key); cache.set(key, value); if (cache.size > limit) cache.delete(cache.keys().next().value); }
 
 // --- LOCAL STOCKFISH 19 WASM BRIDGE ---
@@ -832,6 +840,9 @@ function clearFenCache() {
     softMistakesCache.clear();
     softMistakesSelectedMove = '';
     softMistakesLastState = { fen: '', status: 'Click Find when you want mild mistakes', candidates: [], sourceLabel: '' };
+    sacFinderCache.clear();
+    sacFinderSelectedMove = '';
+    sacFinderLastState = { fen: '', status: 'Click Find to scan sacrifice moves', candidates: [], sourceLabel: '' };
     trackedCastling = null;
     trackedCastlingBoard = null;
     log("FEN cache cleared");
@@ -1659,6 +1670,823 @@ async function findSoftMistakes() {
         }
     } finally {
         if (softMistakesController === controller) softMistakesController = null;
+    }
+}
+
+// --- SAC FINDER (ON-DEMAND SACRIFICE SCANNER) ---
+const SAC_SEE_VALUES = { p: 1, n: 3, b: 3, r: 5, q: 9, k: 99 };
+const SAC_PIECE_NAMES = { n: 'N', b: 'B', r: 'R', q: 'Q', p: 'P', k: 'K' };
+
+function getSacFinderConfig() {
+    const cfg = window.chessHelper || {};
+    return {
+        enabled: cfg.masterToggle !== false && !!cfg.superModeEnabled && !!cfg.superModeFeatures?.sacFinder,
+        maxDropCp: 15,
+        minAdvantageCp: 35,
+        maxResults: 4
+    };
+}
+
+function indexToSquare(idx) {
+    return `${'abcdefgh'[idx % 8]}${Math.floor(idx / 8) + 1}`;
+}
+
+function squareToIndex(sq) {
+    if (!sq || sq.length < 2) return -1;
+    const f = 'abcdefgh'.indexOf(sq[0]);
+    const r = Number(sq[1]) - 1;
+    if (f < 0 || f > 7 || r < 0 || r > 7) return -1;
+    return r * 8 + f;
+}
+
+function isKingInCheckOnBoard(board, color) {
+    let kingIdx = -1;
+    for (let i = 0; i < 64; i++) {
+        if (board[i]?.color === color && board[i]?.type === 'k') {
+            kingIdx = i;
+            break;
+        }
+    }
+    if (kingIdx < 0) return false;
+    return attackersOf(board, kingIdx, color === 'w' ? 'b' : 'w').length > 0;
+}
+
+function applySacMoveToBoard(board, fromIdx, toIdx, { promo = null, epCaptureIdx = -1, rookFromIdx = -1, rookToIdx = -1 } = {}) {
+    const next = board.slice();
+    const moving = next[fromIdx];
+    if (!moving) return next;
+    next[fromIdx] = null;
+    if (epCaptureIdx >= 0) next[epCaptureIdx] = null;
+    if (rookFromIdx >= 0 && rookToIdx >= 0 && next[rookFromIdx]) {
+        next[rookToIdx] = { ...next[rookFromIdx], square: indexToSquare(rookToIdx) };
+        next[rookFromIdx] = null;
+    }
+    next[toIdx] = {
+        type: promo || moving.type,
+        color: moving.color,
+        square: indexToSquare(toIdx)
+    };
+    return next;
+}
+
+function generateLegalMovesFromFen(fen) {
+    const parts = String(fen || '').trim().split(/\s+/);
+    const board = fenToPieceBoard(fen);
+    if (!board) return null;
+    const activeColor = parts[1] === 'b' ? 'b' : 'w';
+    const enemyColor = activeColor === 'w' ? 'b' : 'w';
+    const castling = parts[2] || '-';
+    const epIdx = parts[3] && parts[3] !== '-' ? squareToIndex(parts[3]) : -1;
+    const moves = [];
+
+    const pushIfLegal = (fromIdx, toIdx, extra = {}) => {
+        const moving = board[fromIdx];
+        const target = board[toIdx];
+        const afterBoard = applySacMoveToBoard(board, fromIdx, toIdx, extra);
+        if (isKingInCheckOnBoard(afterBoard, activeColor)) return;
+        const capturedValue = extra.epCaptureIdx >= 0
+            ? 1
+            : (target && target.color === enemyColor ? (SUPER_PIECE_VALUES[target.type] || 0) : 0);
+        const uci = `${indexToSquare(fromIdx)}${indexToSquare(toIdx)}${extra.promo || ''}`;
+        moves.push({
+            uci,
+            fromIdx,
+            toIdx,
+            movedPiece: moving,
+            promo: extra.promo || null,
+            capturedValue,
+            afterBoard
+        });
+    };
+
+    const knightOffsets = [[-2,-1],[-2,1],[-1,-2],[-1,2],[1,-2],[1,2],[2,-1],[2,1]];
+    const diagDirs = [[-1,-1],[-1,1],[1,-1],[1,1]];
+    const orthDirs = [[-1,0],[1,0],[0,-1],[0,1]];
+
+    for (let idx = 0; idx < 64; idx++) {
+        const piece = board[idx];
+        if (!piece || piece.color !== activeColor) continue;
+        const f = idx % 8;
+        const r = Math.floor(idx / 8);
+
+        if (piece.type === 'p') {
+            const dir = activeColor === 'w' ? 1 : -1;
+            const startRank = activeColor === 'w' ? 1 : 6;
+            const promoRank = activeColor === 'w' ? 7 : 0;
+            const oneR = r + dir;
+            if (oneR >= 0 && oneR <= 7) {
+                const oneIdx = oneR * 8 + f;
+                if (!board[oneIdx]) {
+                    if (oneR === promoRank) {
+                        for (const promo of ['q', 'r', 'b', 'n']) pushIfLegal(idx, oneIdx, { promo });
+                    } else {
+                        pushIfLegal(idx, oneIdx);
+                        if (r === startRank) {
+                            const twoIdx = (r + dir * 2) * 8 + f;
+                            if (!board[twoIdx]) pushIfLegal(idx, twoIdx);
+                        }
+                    }
+                }
+                for (const df of [-1, 1]) {
+                    const cf = f + df;
+                    if (cf < 0 || cf > 7) continue;
+                    const capIdx = oneR * 8 + cf;
+                    const target = board[capIdx];
+                    if (target && target.color === enemyColor) {
+                        if (oneR === promoRank) {
+                            for (const promo of ['q', 'r', 'b', 'n']) pushIfLegal(idx, capIdx, { promo });
+                        } else {
+                            pushIfLegal(idx, capIdx);
+                        }
+                    } else if (capIdx === epIdx) {
+                        const epCapIdx = r * 8 + cf;
+                        const epPawn = board[epCapIdx];
+                        if (epPawn && epPawn.color === enemyColor && epPawn.type === 'p') {
+                            pushIfLegal(idx, capIdx, { epCaptureIdx: epCapIdx });
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+
+        if (piece.type === 'n') {
+            for (const [df, dr] of knightOffsets) {
+                const nf = f + df, nr = r + dr;
+                if (nf < 0 || nf > 7 || nr < 0 || nr > 7) continue;
+                const toIdx = nr * 8 + nf;
+                if (board[toIdx]?.color === activeColor) continue;
+                pushIfLegal(idx, toIdx);
+            }
+            continue;
+        }
+
+        if (piece.type === 'k') {
+            for (let df = -1; df <= 1; df++) {
+                for (let dr = -1; dr <= 1; dr++) {
+                    if (!df && !dr) continue;
+                    const nf = f + df, nr = r + dr;
+                    if (nf < 0 || nf > 7 || nr < 0 || nr > 7) continue;
+                    const toIdx = nr * 8 + nf;
+                    if (board[toIdx]?.color === activeColor) continue;
+                    pushIfLegal(idx, toIdx);
+                }
+            }
+            if (activeColor === 'w' && idx === 4 && !isKingInCheckOnBoard(board, 'w')) {
+                if (castling.includes('K') && !board[5] && !board[6] && board[7]?.color === 'w' && board[7]?.type === 'r' &&
+                    !attackersOf(board, 5, 'b').length && !attackersOf(board, 6, 'b').length) {
+                    pushIfLegal(4, 6, { rookFromIdx: 7, rookToIdx: 5 });
+                }
+                if (castling.includes('Q') && !board[3] && !board[2] && !board[1] && board[0]?.color === 'w' && board[0]?.type === 'r' &&
+                    !attackersOf(board, 3, 'b').length && !attackersOf(board, 2, 'b').length) {
+                    pushIfLegal(4, 2, { rookFromIdx: 0, rookToIdx: 3 });
+                }
+            } else if (activeColor === 'b' && idx === 60 && !isKingInCheckOnBoard(board, 'b')) {
+                if (castling.includes('k') && !board[61] && !board[62] && board[63]?.color === 'b' && board[63]?.type === 'r' &&
+                    !attackersOf(board, 61, 'w').length && !attackersOf(board, 62, 'w').length) {
+                    pushIfLegal(60, 62, { rookFromIdx: 63, rookToIdx: 61 });
+                }
+                if (castling.includes('q') && !board[59] && !board[58] && !board[57] && board[56]?.color === 'b' && board[56]?.type === 'r' &&
+                    !attackersOf(board, 59, 'w').length && !attackersOf(board, 58, 'w').length) {
+                    pushIfLegal(60, 58, { rookFromIdx: 56, rookToIdx: 59 });
+                }
+            }
+            continue;
+        }
+
+        const dirs = piece.type === 'b' ? diagDirs : piece.type === 'r' ? orthDirs : [...diagDirs, ...orthDirs];
+        for (const [df, dr] of dirs) {
+            let nf = f + df, nr = r + dr;
+            while (nf >= 0 && nf <= 7 && nr >= 0 && nr <= 7) {
+                const toIdx = nr * 8 + nf;
+                const occupant = board[toIdx];
+                if (!occupant) {
+                    pushIfLegal(idx, toIdx);
+                } else {
+                    if (occupant.color === enemyColor) pushIfLegal(idx, toIdx);
+                    break;
+                }
+                nf += df;
+                nr += dr;
+            }
+        }
+    }
+
+    return { board, activeColor, moves };
+}
+
+function findLeastValuableLegalAttacker(simBoard, targetIdx, side) {
+    const attackers = attackersOf(simBoard, targetIdx, side);
+    if (!attackers.length) return null;
+    const sorted = attackers
+        .map(piece => ({ piece, index: squareToIndex(piece.square), val: SAC_SEE_VALUES[piece.type] || 99 }))
+        .sort((a, b) => a.val - b.val);
+    for (const candidate of sorted) {
+        if (candidate.index < 0) continue;
+        const nextSim = simBoard.slice();
+        nextSim[targetIdx] = { ...candidate.piece, square: indexToSquare(targetIdx) };
+        nextSim[candidate.index] = null;
+        if (!isKingInCheckOnBoard(nextSim, side)) {
+            return candidate;
+        }
+    }
+    return null;
+}
+
+function seeGainBySide(board, targetIdx, firstColor) {
+    const target = board[targetIdx];
+    if (!target || target.color === firstColor) return 0;
+    const sim = board.slice();
+    const gains = [];
+    let side = firstColor;
+    let current = target;
+    let guard = 0;
+
+    while (guard++ < 32) {
+        const atk = findLeastValuableLegalAttacker(sim, targetIdx, side);
+        if (!atk) break;
+        gains.push(SAC_SEE_VALUES[current.type] || 0);
+        sim[targetIdx] = { ...atk.piece, square: indexToSquare(targetIdx) };
+        sim[atk.index] = null;
+        current = sim[targetIdx];
+        side = side === 'w' ? 'b' : 'w';
+    }
+
+    if (!gains.length) return 0;
+    let best = 0;
+    for (let i = gains.length - 1; i >= 0; i--) {
+        best = Math.max(0, gains[i] - best);
+    }
+    return best;
+}
+
+function findBoardSacrificeCandidates(fen) {
+    const pos = generateLegalMovesFromFen(fen);
+    if (!pos || !pos.moves.length) return { activeColor: pos?.activeColor || 'w', sacMoves: [], sacMap: new Map() };
+
+    const { board, activeColor, moves } = pos;
+    const enemyColor = activeColor === 'w' ? 'b' : 'w';
+    const beforeSeeCache = new Map();
+    const getBeforeSee = (idx) => {
+        if (!beforeSeeCache.has(idx)) {
+            beforeSeeCache.set(idx, seeGainBySide(board, idx, enemyColor));
+        }
+        return beforeSeeCache.get(idx);
+    };
+
+    const sacEntries = [];
+    for (const move of moves) {
+        const movedType = move.promo || move.movedPiece.type;
+        const landingLoss = seeGainBySide(move.afterBoard, move.toIdx, enemyColor);
+        const directNetSac = ['n', 'b', 'r', 'q'].includes(movedType)
+            ? Math.max(0, landingLoss - move.capturedValue)
+            : 0;
+
+        let bestExposedSac = 0;
+        let exposedType = null;
+        let exposedNewlyHung = false;
+        for (let idx = 0; idx < 64; idx++) {
+            if (idx === move.toIdx) continue;
+            const p = move.afterBoard[idx];
+            if (!p || p.color !== activeColor || !['n', 'b', 'r', 'q'].includes(p.type)) continue;
+            const afterSee = seeGainBySide(move.afterBoard, idx, enemyColor);
+            const net = afterSee - move.capturedValue;
+            if (net < 2) continue;
+            const beforePiece = board[idx];
+            const beforeSee = (beforePiece && beforePiece.color === activeColor && beforePiece.type === p.type)
+                ? getBeforeSee(idx)
+                : 0;
+            if (net > bestExposedSac || (net === bestExposedSac && afterSee > beforeSee && !exposedNewlyHung)) {
+                bestExposedSac = net;
+                exposedType = p.type;
+                exposedNewlyHung = afterSee > beforeSee;
+            }
+        }
+
+        if (directNetSac >= 2) {
+            sacEntries.push({
+                move: move.uci,
+                sacPawns: directNetSac,
+                sacPiece: movedType,
+                sacKind: 'direct',
+                priority: 300 + directNetSac * 10
+            });
+        } else if (bestExposedSac >= 2 && exposedNewlyHung) {
+            sacEntries.push({
+                move: move.uci,
+                sacPawns: bestExposedSac,
+                sacPiece: exposedType,
+                sacKind: 'exposed',
+                priority: 200 + bestExposedSac * 10
+            });
+        } else if (bestExposedSac >= 3) {
+            sacEntries.push({
+                move: move.uci,
+                sacPawns: bestExposedSac,
+                sacPiece: exposedType,
+                sacKind: 'hanging',
+                priority: 100 + bestExposedSac * 10
+            });
+        }
+    }
+
+    sacEntries.sort((a, b) => b.priority - a.priority || b.sacPawns - a.sacPawns);
+    const trimmed = sacEntries.slice(0, 10);
+    const sacMap = new Map(trimmed.map(item => [item.move, item]));
+    return { activeColor, sacMoves: trimmed.map(item => item.move), sacMap };
+}
+
+function getMoverScoreFromLocalLine(line, activeColor) {
+    if (!line) return null;
+    const povFactor = activeColor === 'b' ? -1 : 1;
+    if (line.mate !== null && line.mate !== undefined && Number.isFinite(Number(line.mate))) {
+        const whiteMate = Number(line.mate);
+        return {
+            type: 'mate',
+            mate: whiteMate === 0 ? 0 : whiteMate * povFactor,
+            whiteMate,
+            cp: null,
+            whiteCp: null
+        };
+    }
+    const whiteCp = Number.isFinite(line.rawCp)
+        ? line.rawCp
+        : Number.isFinite(line.evaluation)
+            ? Math.round(line.evaluation * 100)
+            : null;
+    if (whiteCp === null || !Number.isFinite(whiteCp)) return null;
+    return { type: 'cp', cp: whiteCp * povFactor, whiteCp, mate: null, whiteMate: null };
+}
+
+function finalizeSacFinderCandidates(lines, bestMoveHint, activeColor, sacMap, cfg) {
+    const sorted = (Array.isArray(lines) ? lines : [])
+        .filter(l => l && l.move)
+        .sort((a, b) => (a.multipv || 999) - (b.multipv || 999));
+    if (!sorted.length) return { candidates: [], reason: 'no_moves' };
+
+    let anchorLine = sorted[0];
+    let anchorScore = getMoverScoreFromLocalLine(anchorLine, activeColor);
+    if (bestMoveHint) {
+        const hinted = sorted.find(l => l.move === bestMoveHint);
+        const hintedScore = getMoverScoreFromLocalLine(hinted, activeColor);
+        const hintedBetter = hintedScore && (
+            !anchorScore ||
+            (hintedScore.type === 'mate' && hintedScore.mate > 0 && (anchorScore.type !== 'mate' || anchorScore.mate <= 0 || hintedScore.mate < anchorScore.mate)) ||
+            (hintedScore.type === 'cp' && anchorScore.type === 'cp' && hintedScore.cp > anchorScore.cp)
+        );
+        if (hinted && hintedBetter) {
+            anchorLine = hinted;
+            anchorScore = hintedScore;
+        }
+    }
+
+    if (!anchorScore) return { candidates: [], reason: 'no_score' };
+    if (anchorScore.type === 'cp' && anchorScore.cp < cfg.minAdvantageCp) {
+        return { candidates: [], reason: 'not_better_position' };
+    }
+    if (anchorScore.type === 'mate' && anchorScore.mate <= 0) {
+        return { candidates: [], reason: 'not_better_position' };
+    }
+
+    const matches = [];
+    const seen = new Set();
+    for (const line of sorted) {
+        if (!line.move || seen.has(line.move)) continue;
+        const sacInfo = sacMap.get(line.move);
+        if (!sacInfo) continue;
+        seen.add(line.move);
+
+        const score = getMoverScoreFromLocalLine(line, activeColor);
+        if (!score) continue;
+
+        let dropCp = 0;
+        let evalPawns = 0;
+        let evalLabel = '';
+        if (score.type === 'mate') {
+            if (score.mate <= 0) continue;
+            if (anchorScore.type === 'mate' && anchorScore.mate > 0 && score.mate > anchorScore.mate + 2) continue;
+            evalPawns = score.whiteMate > 0 ? 99 : -99;
+            evalLabel = `#${Math.abs(score.mate)}`;
+            dropCp = -500;
+        } else {
+            if (score.cp < cfg.minAdvantageCp) continue;
+            if (anchorScore.type === 'mate' && anchorScore.mate > 0) continue;
+            dropCp = Math.round(anchorScore.cp - score.cp);
+            if (dropCp > cfg.maxDropCp) continue;
+            evalPawns = Number((score.whiteCp / 100).toFixed(2));
+            evalLabel = `${evalPawns >= 0 ? '+' : ''}${evalPawns.toFixed(2)}`;
+        }
+
+        matches.push({
+            move: line.move,
+            sacPawns: sacInfo.sacPawns,
+            sacPiece: sacInfo.sacPiece,
+            sacKind: sacInfo.sacKind,
+            dropCp,
+            evalCp: score.whiteCp ?? null,
+            evalPawns,
+            mate: score.type === 'mate' ? score.mate : null,
+            evalLabel
+        });
+    }
+
+    matches.sort((a, b) => {
+        if (a.dropCp !== b.dropCp) return a.dropCp - b.dropCp;
+        return b.sacPawns - a.sacPawns;
+    });
+
+    return {
+        candidates: matches.slice(0, cfg.maxResults),
+        reason: matches.length ? 'ok' : 'no_sac_keeps_eval'
+    };
+}
+
+function sacFinderReasonMessage(reason) {
+    if (reason === 'no_board_sacs') return 'No hanging piece sacrifices available';
+    if (reason === 'not_better_position') return 'Need a better position (+0.35 or more)';
+    if (reason === 'terminal') return 'Game position is terminal';
+    return 'No sacrifice keeps evaluation without dropping';
+}
+
+function buildSacFinderChip(cand, state) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = `ch-sac-finder-chip${sacFinderSelectedMove === cand.move ? ' is-active' : ''}`;
+    const pieceLabel = SAC_PIECE_NAMES[cand.sacPiece] || '';
+    const sacLabel = `−${cand.sacPawns}${pieceLabel}`;
+    const evalLabel = cand.evalLabel || (cand.mate ? `#${Math.abs(cand.mate)}` : `${Number(cand.evalPawns || 0) >= 0 ? '+' : ''}${Number(cand.evalPawns || 0).toFixed(2)}`);
+    btn.title = `${fmtMoveArrow(cand.move)}: hangs ${cand.sacPawns} mat (${pieceLabel || 'piece'}) · eval ${evalLabel} (click to play move)`;
+
+    const moveEl = document.createElement('strong');
+    moveEl.textContent = fmtMoveArrow(cand.move);
+    const matEl = document.createElement('span');
+    matEl.className = 'ch-sac-mat';
+    matEl.textContent = sacLabel;
+    const evalEl = document.createElement('span');
+    evalEl.className = 'ch-sm-eval';
+    evalEl.textContent = evalLabel;
+
+    btn.append(moveEl, matEl, evalEl);
+    btn.addEventListener('mouseenter', () => {
+        sacFinderSelectedMove = cand.move;
+        window.drawArrow?.('sacFinder', cand.move);
+    });
+    btn.addEventListener('mouseleave', () => {
+        if (sacFinderSelectedMove === cand.move) {
+            sacFinderSelectedMove = '';
+            window.clearArrow?.('sacFinder');
+        }
+    });
+    btn.addEventListener('click', async () => {
+        const liveFen = getFEN();
+        const scannedFen = state.fen || sacFinderCurrentFen;
+        if (!liveFen || (scannedFen && liveFen !== scannedFen)) {
+            renderSacFinderState({ fen: liveFen || '', status: 'Board changed — click Find again', candidates: [], sourceLabel: '' });
+            return;
+        }
+        if ((liveFen.split(' ')[1] || 'w') !== getMyColor()) {
+            window.showCustomModal?.('Wait for your turn', 'You can only play a sacrifice move on your turn.');
+            return;
+        }
+        sacFinderSelectedMove = '';
+        window.clearArrow?.('sacFinder');
+        for (const chip of (window.chessHelperUi?.queryAll?.('.ch-sac-finder-chip') || [])) chip.disabled = true;
+        try {
+            await makeMove(cand.move);
+        } finally {
+            clearSacFinder();
+        }
+    });
+    return btn;
+}
+
+function clearSacFinder() {
+    if (sacFinderController) {
+        sacFinderController.abort();
+        sacFinderController = null;
+    }
+    sacFinderSelectedMove = '';
+    window.clearArrow?.('sacFinder');
+    const liveFen = getFEN() || '';
+    renderSacFinderState({ fen: liveFen, status: liveFen ? 'Click Find for this turn' : 'Click Find to scan sacrifice moves', candidates: [], sourceLabel: '' });
+}
+
+function renderSacFinderState(state = sacFinderLastState) {
+    sacFinderLastState = state;
+    const uiGet = id => window.chessHelperUi?.getEl?.(id) || null;
+    const card = uiGet('ch-sac-finder-card');
+    const list = uiGet('ch-sac-finder-list');
+    const sourceEl = uiGet('ch-sac-finder-source-label');
+    const findBtn = uiGet('ch-btn-find-sacs');
+
+    const dock = uiGet('ch-sac-finder-dock');
+    const dockList = uiGet('ch-dock-sac-finder-list');
+    const dockRange = uiGet('ch-dock-sac-finder-range');
+    const dockFindBtn = uiGet('ch-dock-find-sacs');
+    const dockClearBtn = uiGet('ch-dock-clear-sacs');
+    if (!card && !dock) return;
+
+    if (isAccessBlocked()) {
+        if (card) card.style.display = 'none';
+        if (dock) dock.style.display = 'none';
+        return;
+    }
+
+    const cfg = getSacFinderConfig();
+    const candidates = Array.isArray(state.candidates) ? state.candidates : [];
+    if (window.chessHelperStreamerState) {
+        window.chessHelperStreamerState.sacFinder = cfg.enabled ? {
+            status: state.status || '',
+            loading: Boolean(state.loading),
+            candidates: candidates.slice(0, 4).map(c => ({
+                move: c.move,
+                sacPawns: Number(c.sacPawns || 0),
+                sacPiece: c.sacPiece || '',
+                evalLabel: c.evalLabel || '',
+            })),
+        } : null;
+        window.syncStreamerCompanion?.();
+    }
+    if (!cfg.enabled) {
+        if (card) card.style.display = 'none';
+        if (dock) dock.style.display = 'none';
+        return;
+    }
+
+    if (card) card.style.display = 'block';
+    if (dock) dock.style.display = window.chessHelper?.streamerProof ? 'none' : 'block';
+    if (sourceEl) sourceEl.textContent = state.sourceLabel ? `· ${state.sourceLabel}` : '';
+    if (dockRange) dockRange.textContent = state.sourceLabel ? `SAC · ${state.sourceLabel}` : 'SAC';
+
+    if (findBtn) {
+        findBtn.disabled = Boolean(state.loading);
+        findBtn.textContent = state.loading ? 'Scanning…' : 'Find';
+    }
+    if (dockFindBtn) {
+        dockFindBtn.disabled = Boolean(state.loading);
+        dockFindBtn.textContent = state.loading ? 'Scanning…' : 'Find Sac';
+    }
+
+    if (candidates.length && !sacFinderSelectedMove) {
+        sacFinderSelectedMove = candidates[0].move;
+        window.drawArrow?.('sacFinder', candidates[0].move);
+    }
+
+    if (list) {
+        list.replaceChildren();
+        if (!candidates.length) {
+            const item = document.createElement('span');
+            item.className = 'ch-soft-mistakes-status';
+            item.textContent = state.status || 'Click Find to scan sacrifice moves';
+            list.appendChild(item);
+        } else {
+            for (const cand of candidates) list.appendChild(buildSacFinderChip(cand, state));
+        }
+    }
+
+    if (dockList) {
+        dockList.replaceChildren();
+        const isIdlePrompt = !state.loading && !candidates.length && (!state.status || /^Click Find /i.test(state.status));
+        if (dockClearBtn) {
+            dockClearBtn.style.display = (!isIdlePrompt && !state.loading) ? 'inline-block' : 'none';
+        }
+        if (candidates.length) {
+            for (const cand of candidates) dockList.appendChild(buildSacFinderChip(cand, state));
+        } else if (!isIdlePrompt && state.status) {
+            const item = document.createElement('span');
+            item.className = 'ch-soft-mistakes-status';
+            item.textContent = state.status;
+            dockList.appendChild(item);
+        }
+    }
+}
+
+function refreshSacFinderCard() {
+    renderSacFinderState(sacFinderLastState);
+}
+
+function syncSacFinderForFen(fen) {
+    if (!fen) {
+        sacFinderCurrentFen = '';
+        sacFinderSelectedMove = '';
+        if (sacFinderController) sacFinderController.abort();
+        sacFinderController = null;
+        window.clearArrow?.('sacFinder');
+        renderSacFinderState({ fen: '', status: 'Click Find to scan sacrifice moves', candidates: [], sourceLabel: '' });
+        return;
+    }
+    if (fen === sacFinderCurrentFen) {
+        refreshSacFinderCard();
+        return;
+    }
+    sacFinderCurrentFen = fen;
+    sacFinderSelectedMove = '';
+    if (sacFinderController) sacFinderController.abort();
+    sacFinderController = null;
+    window.clearArrow?.('sacFinder');
+    renderSacFinderState({ fen, status: 'Click Find for this turn', candidates: [], sourceLabel: '' });
+}
+
+function fetchMujahiSacFinder(fen, cfg, signal) {
+    const baseUrl = getMujahiBaseUrl();
+    return new Promise((resolve, reject) => {
+        if (signal?.aborted) { reject(localEngineAbortError()); return; }
+        if (typeof chrome === 'undefined' || !chrome.runtime?.sendMessage) {
+            reject(new Error('Extension runtime bridge unavailable.'));
+            return;
+        }
+        let settled = false;
+        const onAbort = () => {
+            if (settled) return;
+            settled = true;
+            reject(localEngineAbortError());
+        };
+        signal?.addEventListener('abort', onAbort, { once: true });
+        chrome.runtime.sendMessage({
+            type: 'MUJAHI_SAC_FINDER',
+            baseUrl,
+            fen,
+            maxDropCp: cfg.maxDropCp,
+            minAdvantageCp: cfg.minAdvantageCp,
+            maxResults: cfg.maxResults,
+            timeoutMs: 30000,
+            licenseKey: getActiveLicenseKey(),
+            installId: getInstallId()
+        }, (res) => {
+            signal?.removeEventListener('abort', onAbort);
+            if (settled || signal?.aborted) return;
+            settled = true;
+            const lastErr = chrome.runtime.lastError;
+            if (lastErr) { reject(new Error(lastErr.message)); return; }
+            if (!res?.ok) {
+                const err = new Error(res?.error || 'MUJAHI sac finder failed');
+                err.status = Number(res?.status) || 0;
+                err.code = res?.code || '';
+                reject(err);
+                return;
+            }
+            if (res.payload?.quota) syncQuotaFromMujahi(res.payload.quota);
+            resolve(res.payload);
+        });
+    });
+}
+
+async function runLocalWasmSacFinder(fen, cfg, signal) {
+    const { activeColor, sacMoves, sacMap } = findBoardSacrificeCandidates(fen);
+    if (!sacMoves.length) {
+        return { candidates: [], reason: 'no_board_sacs', sourceLabel: 'SF19 Local' };
+    }
+    const cachedBest = engineAnalysisCache.get(fen);
+    let bestMoveHint = cachedBest?.move || null;
+    let bestBaselineScore = cachedBest ? getMoverScoreFromLocalLine(cachedBest, activeColor) : null;
+
+    if (!bestMoveHint || !bestBaselineScore) {
+        const baseline = await runLocalWasmMultiPv(fen, { depth: 8, multiPv: 1, signal });
+        if (baseline?.terminal) {
+            return { candidates: [], reason: 'terminal', sourceLabel: 'SF19 Local' };
+        }
+        const topLine = baseline?.lines?.[0];
+        bestMoveHint = topLine?.move || baseline?.bestmove || null;
+        bestBaselineScore = getMoverScoreFromLocalLine(topLine, activeColor);
+    }
+
+    if (bestBaselineScore) {
+        if (bestBaselineScore.type === 'cp' && bestBaselineScore.cp < cfg.minAdvantageCp - 25) {
+            return { candidates: [], reason: 'not_better_position', sourceLabel: 'SF19 Local' };
+        }
+        if (bestBaselineScore.type === 'mate' && bestBaselineScore.mate <= 0) {
+            return { candidates: [], reason: 'not_better_position', sourceLabel: 'SF19 Local' };
+        }
+    }
+
+    const searchMoves = bestMoveHint && !sacMap.has(bestMoveHint)
+        ? [bestMoveHint, ...sacMoves]
+        : [...sacMoves];
+    const stage2 = await runLocalWasmMultiPv(fen, {
+        depth: 10,
+        multiPv: searchMoves.length,
+        searchMoves,
+        signal
+    });
+    if (stage2?.terminal) {
+        return { candidates: [], reason: 'terminal', sourceLabel: 'SF19 Local' };
+    }
+    const out = finalizeSacFinderCandidates(
+        stage2?.lines || [],
+        bestMoveHint,
+        activeColor,
+        sacMap,
+        cfg
+    );
+    return { ...out, sourceLabel: 'SF19 Local' };
+}
+
+async function runLocalWasmSacFinderWithRetry(fen, cfg, signal) {
+    if (localEngineFailure) {
+        resetLocalEngineRuntime({ terminate: true, error: localEngineAbortError() });
+    }
+    const prevSuppress = localEngineSuppressModal;
+    localEngineSuppressModal = true;
+    try {
+        return await runLocalWasmSacFinder(fen, cfg, signal);
+    } finally {
+        localEngineSuppressModal = prevSuppress;
+    }
+}
+
+async function findSacFinder() {
+    if (isAccessBlocked()) { refreshSacFinderCard(); return; }
+    const cfg = getSacFinderConfig();
+    if (!cfg.enabled) { refreshSacFinderCard(); return; }
+    const fen = getFEN();
+    if (!fen) {
+        renderSacFinderState({ fen: '', status: 'Open a live board first', candidates: [], sourceLabel: '' });
+        return;
+    }
+
+    sacFinderCurrentFen = fen;
+    sacFinderSelectedMove = '';
+    window.clearArrow?.('sacFinder');
+
+    const provider = getEngineProvider();
+    const cacheKey = `${provider}|${fen}|${cfg.maxDropCp}|${cfg.minAdvantageCp}|${cfg.maxResults}`;
+    const cached = sacFinderCache.get(cacheKey);
+    if (cached) {
+        renderSacFinderState({ fen, ...cached });
+        return;
+    }
+
+    if (sacFinderController) sacFinderController.abort();
+    const controller = new AbortController();
+    sacFinderController = controller;
+    renderSacFinderState({ fen, loading: true, status: 'Scanning sacrifices…', candidates: [], sourceLabel: '' });
+
+    try {
+        let result = null;
+        if (provider === 'mujahi') {
+            try {
+                const payload = await fetchMujahiSacFinder(fen, cfg, controller.signal);
+                result = {
+                    candidates: Array.isArray(payload?.candidates) ? payload.candidates : [],
+                    reason: payload?.reason || 'ok',
+                    sourceLabel: 'MUJAHI SF19'
+                };
+            } catch (apiErr) {
+                if (apiErr?.name === 'AbortError' || controller.signal.aborted) return;
+                if (['LICENSE_KEY_REQUIRED', 'INVALID_KEY', 'MOVES_EXHAUSTED', 'ACCESS_DISABLED'].includes(apiErr?.code)) {
+                    handleMujahiError(apiErr);
+                    throw apiErr;
+                }
+                try {
+                    result = await runLocalWasmSacFinderWithRetry(fen, cfg, controller.signal);
+                } catch (wasmErr) {
+                    if (wasmErr?.name === 'AbortError' || controller.signal.aborted) return;
+                    throw wasmErr;
+                }
+            }
+        } else {
+            try {
+                result = await runLocalWasmSacFinderWithRetry(fen, cfg, controller.signal);
+            } catch (wasmErr) {
+                if (wasmErr?.name === 'AbortError' || controller.signal.aborted) return;
+                if (provider !== 'wasm') {
+                    try {
+                        const payload = await fetchMujahiSacFinder(fen, cfg, controller.signal);
+                        result = {
+                            candidates: Array.isArray(payload?.candidates) ? payload.candidates : [],
+                            reason: payload?.reason || 'ok',
+                            sourceLabel: 'MUJAHI SF19'
+                        };
+                    } catch (apiErr) {
+                        if (apiErr?.name === 'AbortError' || controller.signal.aborted) return;
+                        throw wasmErr;
+                    }
+                } else {
+                    throw wasmErr;
+                }
+            }
+        }
+
+        if (controller.signal.aborted || getFEN() !== fen) return;
+        const nextState = result.candidates.length
+            ? { fen, loading: false, candidates: result.candidates, status: '', sourceLabel: result.sourceLabel }
+            : { fen, loading: false, candidates: [], status: sacFinderReasonMessage(result.reason), sourceLabel: result.sourceLabel };
+
+        setBoundedCache(sacFinderCache, cacheKey, nextState, 120);
+        renderSacFinderState(nextState);
+    } catch (err) {
+        if (err?.name === 'AbortError' || controller.signal.aborted) return;
+        if (getFEN() === fen) {
+            renderSacFinderState({
+                fen,
+                loading: false,
+                candidates: [],
+                status: err?.message || 'Scan failed — try again',
+                sourceLabel: ''
+            });
+        }
+    } finally {
+        if (sacFinderController === controller) sacFinderController = null;
     }
 }
 
@@ -2748,13 +3576,16 @@ async function checkTurnAndPlay() {
     if (isAccessBlocked() || (window.chessHelper && window.chessHelper.masterToggle === false)) {
         if (activeAnalysisController) activeAnalysisController.abort();
         if (softMistakesController) softMistakesController.abort();
+        if (sacFinderController) sacFinderController.abort();
         softMistakesController = null;
+        sacFinderController = null;
         mujahiProvider?.cancelAll();
         lastObservedFen = '';
         activeAnalysisFen = '';
         if (window.clearAllArrows) window.clearAllArrows();
         superModeClearBoardOverlay();
         refreshSoftMistakesCard();
+        refreshSacFinderCard();
         return;
     }
     checkForGameEnd();
@@ -2762,6 +3593,7 @@ async function checkTurnAndPlay() {
     if (!fen) return;
     updateSuperModeLocal(fen);
     syncSoftMistakesForFen(fen);
+    syncSacFinderForFen(fen);
 
     // Always read the current FEN, even while older requests are still running.
     if (fen !== lastObservedFen) {
@@ -2909,7 +3741,9 @@ function onVisibilityChange() {
         if (scheduledFrame) { cancelAnimationFrame(scheduledFrame); scheduledFrame = 0; }
         if (activeAnalysisController) activeAnalysisController.abort();
         if (softMistakesController) softMistakesController.abort();
+        if (sacFinderController) sacFinderController.abort();
         softMistakesController = null;
+        sacFinderController = null;
         mujahiProvider?.cancelAll();
         analysisGeneration++;
         activeAnalysisFen = '';
@@ -2955,6 +3789,9 @@ window.chessHelperEngine = {
     findSoftMistakes: findSoftMistakes,
     clearSoftMistakes: clearSoftMistakes,
     refreshSoftMistakesCard: refreshSoftMistakesCard,
+    findSacFinder: findSacFinder,
+    clearSacFinder: clearSacFinder,
+    refreshSacFinderCard: refreshSacFinderCard,
     reviewSuperModeSession: reviewSuperModeSession,
     getSuperModeSession: () => superModeSession.slice()
 };

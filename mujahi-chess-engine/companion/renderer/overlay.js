@@ -3,6 +3,7 @@
 const ARROW_CONFIG = {
   database:    { stroke: '#5aa4ff', hlStart: 'rgba(67,126,255,0.30)', hlEnd: 'rgba(90,164,255,0.48)', speed: 0.9, z: 2 },
   softMistake: { stroke: '#f59e0b', hlStart: 'rgba(245,158,11,0.28)', hlEnd: 'rgba(245,158,11,0.48)', speed: 1.15, z: 3 },
+  sacFinder:   { stroke: '#fb7185', hlStart: 'rgba(244,63,94,0.28)',  hlEnd: 'rgba(244,63,94,0.50)',  speed: 0.95, z: 3 },
   d5:          { stroke: '#38bdf8', hlStart: 'rgba(56,189,248,0.32)', hlEnd: 'rgba(56,189,248,0.50)', speed: 0.75, z: 4 },
   d10:         { stroke: '#2dd4bf', hlStart: 'rgba(45,212,191,0.32)', hlEnd: 'rgba(45,212,191,0.50)', speed: 1.3, z: 5 },
   d15:         { stroke: '#4ade80', hlStart: 'rgba(74,222,128,0.35)', hlEnd: 'rgba(74,222,128,0.55)', speed: 1.0, z: 6 },
@@ -94,7 +95,7 @@ function renderOverlay(state) {
   const flipped = Boolean(state.flipped);
   const arrows = state.arrows || {};
 
-  for (const key of ['database', 'softMistake', 'd5', 'd10', 'd15']) {
+  for (const key of ['database', 'softMistake', 'sacFinder', 'd5', 'd10', 'd15']) {
     if (arrows[key]) addArrow(layer, key, arrows[key], flipped);
   }
 

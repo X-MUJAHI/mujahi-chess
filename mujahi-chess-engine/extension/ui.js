@@ -46,6 +46,7 @@ const SUPER_MODE_FEATURES = [
     { key: 'blunders', label: 'Blunder move alerts', group: 'Engine insights' },
     { key: 'evalDrop', label: 'Small evaluation-drop alerts', group: 'Engine insights' },
     { key: 'softMistakes', label: 'Soft mistake finder', group: 'Engine insights' },
+    { key: 'sacFinder', label: 'SAC FINDER', group: 'Engine insights' },
     { key: 'opponentBestMove', label: 'Opponent best move', group: 'Engine insights' },
     { key: 'engineTelemetry', label: 'Engine telemetry (NPS)', group: 'Position lookups' },
     { key: 'evalGraph', label: 'Eval sparkline', group: 'Position lookups' },
@@ -682,14 +683,24 @@ input:checked+.ch-slider:before {
   pointer-events: none;
 }
 
-.ch-soft-mistakes-dock {
+.ch-insights-docks {
   position: fixed;
   top: 8px;
   left: 50%;
   transform: translateX(-50%);
   z-index: 100001;
-  pointer-events: auto;
+  pointer-events: none;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
   max-width: calc(100vw - 16px);
+}
+.ch-soft-mistakes-dock,
+.ch-sac-finder-dock {
+  pointer-events: auto;
+  max-width: 100%;
 }
 .ch-sm-dock-bar {
   display: inline-flex;
@@ -704,6 +715,96 @@ input:checked+.ch-slider:before {
   backdrop-filter: blur(8px);
   -webkit-backdrop-filter: blur(8px);
   box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45);
+}
+.ch-sac-finder-card {
+  margin: -4px 0 12px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid rgba(244, 63, 94, 0.28);
+  background: rgba(244, 63, 94, 0.06);
+}
+.ch-sac-finder-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+  color: var(--ch-text-secondary);
+  font-size: 10px;
+}
+.ch-sac-finder-head strong {
+  color: #fecdd3;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.ch-sac-finder-head strong span {
+  color: var(--ch-text-secondary);
+  font-size: 9px;
+  font-weight: 600;
+  letter-spacing: 0;
+  text-transform: none;
+}
+.ch-sac-finder-find-btn {
+  padding: 3px 9px;
+  border: 1px solid rgba(244, 63, 94, 0.5);
+  border-radius: 6px;
+  background: rgba(244, 63, 94, 0.18);
+  color: #ffe4e6;
+  font: 700 10px/1.2 var(--ch-font);
+  cursor: pointer;
+  transition: background 0.15s ease, transform 0.15s ease;
+}
+.ch-sac-finder-find-btn:hover:not(:disabled) {
+  background: rgba(244, 63, 94, 0.3);
+}
+.ch-sac-finder-find-btn:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+.ch-sac-finder-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 7px;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(244, 63, 94, 0.26);
+  color: var(--ch-text-primary);
+  font: 600 10px/1.25 var(--ch-font);
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+.ch-sac-finder-chip:hover {
+  background: rgba(244, 63, 94, 0.16);
+  border-color: rgba(244, 63, 94, 0.55);
+}
+.ch-sac-finder-chip.is-active {
+  background: rgba(244, 63, 94, 0.24);
+  border-color: #fb7185;
+}
+.ch-sac-finder-chip strong {
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.01em;
+}
+.ch-sac-finder-chip .ch-sac-mat {
+  color: #fda4af;
+  font-size: 9px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+.ch-sac-finder-chip .ch-sm-eval {
+  color: var(--ch-text-secondary);
+  font-size: 9px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.ch-sac-dock-bar {
+  border-color: rgba(244, 63, 94, 0.42);
 }
 .ch-sm-dock-range {
   color: var(--ch-text-secondary);
@@ -792,6 +893,7 @@ const BOARD_SHADOW_CSS = `
 .ch-arrow-svg-d15 { z-index: 1002; }
 .ch-arrow-svg-database { z-index: 999; }
 .ch-arrow-svg-softMistake { z-index: 998; }
+.ch-arrow-svg-sacFinder { z-index: 998; }
 
 .ch-board-overlay-inner.tab-hidden .ch-arrow-line { animation-play-state: paused !important; }
 @media (prefers-reduced-motion: reduce) {
@@ -928,6 +1030,7 @@ function applyAccessBlockedUI(blocked, installId = '', reason = '') {
     const controlsBody = uiEl('ch-controls-body');
     const headerControls = uiEl('ch-header-controls');
     const dock = uiEl('ch-soft-mistakes-dock');
+    const sacDock = uiEl('ch-sac-finder-dock');
     const idCode = uiEl('ch-blocked-install-id');
     const reasonText = uiEl('ch-blocked-reason');
     if (idCode) {
@@ -947,6 +1050,9 @@ function applyAccessBlockedUI(blocked, installId = '', reason = '') {
     }
     if (dock && blocked) {
         dock.style.display = 'none';
+    }
+    if (sacDock && blocked) {
+        sacDock.style.display = 'none';
     }
     if (blocked) {
         clearAllArrowsDomOnly();
@@ -1103,6 +1209,14 @@ function initUI() {
                     <button type="button" id="ch-btn-find-soft-mistakes" class="ch-soft-mistakes-find-btn" title="Scan on-demand for mild mistakes causing a small evaluation-bar drop">Find</button>
                 </div>
                 <div id="ch-soft-mistakes-list" class="ch-soft-mistakes-list"><span class="ch-soft-mistakes-status">Click Find when you want mild mistakes</span></div>
+            </section>
+
+            <section id="ch-sac-finder-card" class="ch-sac-finder-card" style="display:none;" title="On-demand sacrifice finder">
+                <div class="ch-sac-finder-head">
+                    <strong>SAC FINDER <span id="ch-sac-finder-source-label"></span></strong>
+                    <button type="button" id="ch-btn-find-sacs" class="ch-sac-finder-find-btn" title="Find sacrifice moves that hang a piece while keeping a better evaluation">Find</button>
+                </div>
+                <div id="ch-sac-finder-list" class="ch-soft-mistakes-list"><span class="ch-soft-mistakes-status">Click Find to scan sacrifice moves</span></div>
             </section>
 
             <div class="ch-row" style="margin-bottom: 12px;" id="ch-premium-block">
@@ -1307,6 +1421,10 @@ function initUI() {
             </section>
         </div>`;
 
+    const insightsDocksEl = document.createElement('div');
+    insightsDocksEl.id = 'ch-insights-docks';
+    insightsDocksEl.className = 'ch-insights-docks';
+
     const softMistakesDockEl = document.createElement('div');
     softMistakesDockEl.id = 'ch-soft-mistakes-dock';
     softMistakesDockEl.className = 'ch-soft-mistakes-dock';
@@ -1321,8 +1439,25 @@ function initUI() {
             <button type="button" id="ch-dock-clear-soft-mistakes" class="ch-sm-dock-close" style="display:none;" title="Clear soft mistake results" aria-label="Clear soft mistake results">✕</button>
         </div>`;
 
+    const sacFinderDockEl = document.createElement('div');
+    sacFinderDockEl.id = 'ch-sac-finder-dock';
+    sacFinderDockEl.className = 'ch-sac-finder-dock';
+    sacFinderDockEl.style.display = 'none';
+    sacFinderDockEl.setAttribute('role', 'region');
+    sacFinderDockEl.setAttribute('aria-label', 'Sacrifice finder');
+    sacFinderDockEl.innerHTML = `
+        <div class="ch-sm-dock-bar ch-sac-dock-bar">
+            <button type="button" id="ch-dock-find-sacs" class="ch-sac-finder-find-btn" title="Find moves that hang a piece while keeping a better evaluation">Find Sac</button>
+            <span id="ch-dock-sac-finder-range" class="ch-sm-dock-range">SAC</span>
+            <div id="ch-dock-sac-finder-list" class="ch-soft-mistakes-list ch-sm-dock-list"></div>
+            <button type="button" id="ch-dock-clear-sacs" class="ch-sm-dock-close" style="display:none;" title="Clear sacrifice finder results" aria-label="Clear sacrifice finder results">✕</button>
+        </div>`;
+
+    insightsDocksEl.appendChild(softMistakesDockEl);
+    insightsDocksEl.appendChild(sacFinderDockEl);
+
     rootEl.appendChild(bubbleEl);
-    rootEl.appendChild(softMistakesDockEl);
+    rootEl.appendChild(insightsDocksEl);
     rootEl.appendChild(panelEl);
     rootEl.appendChild(modalOverlay);
     rootEl.appendChild(superSettingsOverlay);
@@ -1345,6 +1480,7 @@ function initUI() {
 
     if (window.chessHelperEngine?.updateMoveUI) window.chessHelperEngine.updateMoveUI();
     if (window.chessHelperEngine?.refreshSoftMistakesCard) window.chessHelperEngine.refreshSoftMistakesCard();
+    if (window.chessHelperEngine?.refreshSacFinderCard) window.chessHelperEngine.refreshSacFinderCard();
 }
 
 // --- DRAG LOGIC ---
@@ -1359,7 +1495,7 @@ function setupDragEvents() {
 }
 function dragStart(e) {
     const path = e.composedPath ? e.composedPath() : [];
-    if (path.some(n => n === panelEl || (n?.id === 'ch-soft-mistakes-dock'))) return;
+    if (path.some(n => n === panelEl || n?.id === 'ch-insights-docks' || n?.id === 'ch-soft-mistakes-dock' || n?.id === 'ch-sac-finder-dock')) return;
     drag.active = true;
     drag.lastTime = Date.now();
     if (e.type === 'touchstart') {
@@ -1563,6 +1699,7 @@ function setupButtonEvents() {
                 startStreamerProofWatcher();
                 if (window.chessHelperEngine?.refreshSuperMode) window.chessHelperEngine.refreshSuperMode();
                 if (window.chessHelperEngine?.refreshSoftMistakesCard) window.chessHelperEngine.refreshSoftMistakesCard();
+                if (window.chessHelperEngine?.refreshSacFinderCard) window.chessHelperEngine.refreshSacFinderCard();
                 window.syncStreamerCompanion(true);
                 pingStreamerCompanion();
             } else {
@@ -1575,6 +1712,7 @@ function setupButtonEvents() {
                 }
                 if (window.chessHelperEngine?.refreshSuperMode) window.chessHelperEngine.refreshSuperMode();
                 if (window.chessHelperEngine?.refreshSoftMistakesCard) window.chessHelperEngine.refreshSoftMistakesCard();
+                if (window.chessHelperEngine?.refreshSacFinderCard) window.chessHelperEngine.refreshSacFinderCard();
                 if (window.chessHelperEngine?.triggerAutoPlay) window.chessHelperEngine.triggerAutoPlay();
             }
         }, { signal });
@@ -1631,6 +1769,25 @@ function setupButtonEvents() {
         }, { signal });
     }
 
+    const sacFinderFindBtn = uiEl('ch-btn-find-sacs');
+    if (sacFinderFindBtn) {
+        sacFinderFindBtn.addEventListener('click', () => {
+            if (window.chessHelperEngine?.findSacFinder) window.chessHelperEngine.findSacFinder();
+        }, { signal });
+    }
+    const sacFinderDockFindBtn = uiEl('ch-dock-find-sacs');
+    if (sacFinderDockFindBtn) {
+        sacFinderDockFindBtn.addEventListener('click', () => {
+            if (window.chessHelperEngine?.findSacFinder) window.chessHelperEngine.findSacFinder();
+        }, { signal });
+    }
+    const sacFinderDockClearBtn = uiEl('ch-dock-clear-sacs');
+    if (sacFinderDockClearBtn) {
+        sacFinderDockClearBtn.addEventListener('click', () => {
+            if (window.chessHelperEngine?.clearSacFinder) window.chessHelperEngine.clearSacFinder();
+        }, { signal });
+    }
+
     engineSettingsOverlay.querySelectorAll('input[name="ch-engine-provider"]').forEach(input => {
         input.addEventListener('change', (e) => {
             const provider = normalizeEngineProvider(e.target.value);
@@ -1658,6 +1815,7 @@ function setupButtonEvents() {
             if (window.chessHelperEngine?.refreshSuperMode) window.chessHelperEngine.refreshSuperMode();
         } else if (window.chessHelperEngine?.triggerAutoPlay) window.chessHelperEngine.triggerAutoPlay();
         if (window.chessHelperEngine?.refreshSoftMistakesCard) window.chessHelperEngine.refreshSoftMistakesCard();
+        if (window.chessHelperEngine?.refreshSacFinderCard) window.chessHelperEngine.refreshSacFinderCard();
     }, { signal });
 
     uiEl('ch-toggle-autoplay').addEventListener('change', (e) => {
@@ -1682,9 +1840,13 @@ function setupButtonEvents() {
         window.chessHelper.superModeEnabled = e.target.checked;
         localStorage.setItem('ch_supermode_enabled', String(e.target.checked));
         superModeControls.style.display = e.target.checked ? 'block' : 'none';
-        if (!e.target.checked) window.clearArrow('softMistake');
+        if (!e.target.checked) {
+            window.clearArrow('softMistake');
+            window.clearArrow('sacFinder');
+        }
         if (window.chessHelperEngine?.refreshSuperMode) window.chessHelperEngine.refreshSuperMode();
         if (window.chessHelperEngine?.refreshSoftMistakesCard) window.chessHelperEngine.refreshSoftMistakesCard();
+        if (window.chessHelperEngine?.refreshSacFinderCard) window.chessHelperEngine.refreshSacFinderCard();
     }, { signal });
 
     uiEl('ch-supermode-settings').addEventListener('click', () => superSettingsOverlay.classList.add('visible'), { signal });
@@ -1745,6 +1907,10 @@ function setupButtonEvents() {
                 if (!e.target.checked) window.clearArrow('softMistake');
                 if (window.chessHelperEngine?.refreshSoftMistakesCard) window.chessHelperEngine.refreshSoftMistakesCard();
             }
+            if (key === 'sacFinder') {
+                if (!e.target.checked) window.clearArrow('sacFinder');
+                if (window.chessHelperEngine?.refreshSacFinderCard) window.chessHelperEngine.refreshSacFinderCard();
+            }
             if (window.chessHelperEngine?.refreshSuperMode) window.chessHelperEngine.refreshSuperMode();
         }, { signal });
     });
@@ -1788,7 +1954,9 @@ function setupButtonEvents() {
         });
         syncSoftMistakesSettingsAvailability();
         window.clearArrow('softMistake');
+        window.clearArrow('sacFinder');
         if (window.chessHelperEngine?.refreshSoftMistakesCard) window.chessHelperEngine.refreshSoftMistakesCard();
+        if (window.chessHelperEngine?.refreshSacFinderCard) window.chessHelperEngine.refreshSacFinderCard();
         if (window.chessHelperEngine?.refreshSuperMode) window.chessHelperEngine.refreshSuperMode();
     }, { signal });
 
@@ -1932,6 +2100,7 @@ const ARROW_CONFIG = {
     d5:          { stroke: '#38bdf8', hlStart: 'rgba(56,189,248,0.35)', hlEnd: 'rgba(56,189,248,0.55)', speed: 0.75  },
     database:    { stroke: '#5aa4ff', hlStart: 'rgba(67,126,255,0.35)', hlEnd: 'rgba(90,164,255,0.55)', speed: 0.9   },
     softMistake: { stroke: '#f59e0b', hlStart: 'rgba(245,158,11,0.28)', hlEnd: 'rgba(245,158,11,0.48)', speed: 1.15  },
+    sacFinder:   { stroke: '#fb7185', hlStart: 'rgba(244,63,94,0.28)',  hlEnd: 'rgba(244,63,94,0.50)',  speed: 0.95  },
 };
 
 const _colToNum = { 'a': 1, 'b': 2, 'c': 3, 'd': 4, 'e': 5, 'f': 6, 'g': 7, 'h': 8 };
@@ -1942,6 +2111,7 @@ window.chessHelperStreamerState = {
     arrows: {},
     superMode: null,
     softMistakes: null,
+    sacFinder: null,
     fen: '',
 };
 
@@ -1991,6 +2161,7 @@ function sendStreamerPayload() {
         },
         superMode: window.chessHelperStreamerState.superMode || null,
         softMistakes: window.chessHelperStreamerState.softMistakes || null,
+        sacFinder: window.chessHelperStreamerState.sacFinder || null,
         updatedAt: Date.now(),
     };
     try {

@@ -100,6 +100,38 @@ async function analyzeSoftMistakes({ baseUrl, fen, minDropCp, maxDropCp, maxResu
   return payload;
 }
 
+async function analyzeSacFinder({ baseUrl, fen, maxDropCp, minAdvantageCp, maxResults, timeoutMs, licenseKey, installId, signal }) {
+  const url = `${normalizeBaseUrl(baseUrl)}/v1/analyze/sacrifices`;
+  const headers = {
+    'Content-Type': 'application/json',
+    Accept: 'application/json',
+  };
+  if (typeof licenseKey === 'string' && licenseKey.trim()) {
+    headers['X-License-Key'] = licenseKey.trim().toUpperCase();
+  }
+  if (typeof installId === 'string' && installId.trim()) {
+    headers['X-Install-Id'] = installId.trim();
+  }
+  const res = await fetch(url, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      fen,
+      maxDropCp,
+      minAdvantageCp,
+      maxResults,
+      ...(timeoutMs ? { timeoutMs } : {}),
+    }),
+    signal,
+  });
+
+  const payload = await res.json().catch(() => null);
+  if (!res.ok) {
+    throw buildApiError(res.status, payload, 'MUJAHI Sac Finder');
+  }
+  return payload;
+}
+
 async function analyzeStream({ baseUrl, fen, depths, timeoutMs, clientSessionId, licenseKey, installId, signal, onEvent }) {
   const sessionId = clientSessionId || getSessionId();
   const url = `${normalizeBaseUrl(baseUrl)}/v1/analyze/stream`;
@@ -592,6 +624,32 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         sendResponse({
           ok: false,
           error: err?.message || 'MUJAHI soft mistakes request failed',
+          status: err?.status || 0,
+          code: err?.code || '',
+          extensionId: chrome.runtime?.id || '',
+        })
+      );
+    return true;
+  }
+
+  if (msg.type === 'MUJAHI_SAC_FINDER') {
+    const controller = new AbortController();
+    analyzeSacFinder({
+      baseUrl: msg.baseUrl,
+      fen: msg.fen,
+      maxDropCp: msg.maxDropCp,
+      minAdvantageCp: msg.minAdvantageCp,
+      maxResults: msg.maxResults,
+      timeoutMs: msg.timeoutMs,
+      licenseKey: msg.licenseKey,
+      installId: msg.installId,
+      signal: controller.signal,
+    })
+      .then((payload) => sendResponse({ ok: true, payload }))
+      .catch((err) =>
+        sendResponse({
+          ok: false,
+          error: err?.message || 'MUJAHI sac finder request failed',
           status: err?.status || 0,
           code: err?.code || '',
           extensionId: chrome.runtime?.id || '',

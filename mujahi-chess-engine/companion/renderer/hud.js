@@ -11,6 +11,7 @@ const ARROW_COLORS = {
   d5: '#38bdf8',
   database: '#5aa4ff',
   softMistake: '#f59e0b',
+  sacFinder: '#fb7185',
 };
 
 const FILES = 'abcdefgh';
@@ -82,7 +83,7 @@ function renderHud(state) {
   svg.replaceChildren();
   const svgNS = 'http://www.w3.org/2000/svg';
   const arrows = state?.arrows || {};
-  for (const key of ['database', 'softMistake', 'd5', 'd10', 'd15']) {
+  for (const key of ['database', 'softMistake', 'sacFinder', 'd5', 'd10', 'd15']) {
     const move = arrows[key];
     if (!move || move.length < 4) continue;
     const s = sqCenter(move.slice(0, 2), flipped);
@@ -128,6 +129,10 @@ function renderHud(state) {
   }
   if (sm?.winPercent !== null && sm?.winPercent !== undefined) addChip(`Win ${sm.winPercent}%`);
   if (sm?.mate !== null && sm?.mate !== undefined) addChip(`Mate ${Math.abs(sm.mate)}`, '#f87171');
+  const sacFirst = state?.sacFinder?.candidates?.[0];
+  if (sacFirst?.move) {
+    addChip(`Sac ${sacFirst.move} −${sacFirst.sacPawns} (${sacFirst.evalLabel || ''})`.trim(), '#fb7185');
+  }
 }
 
 document.getElementById('btn-overlay')?.addEventListener('click', () => window.companionApi?.setMode('overlay'));

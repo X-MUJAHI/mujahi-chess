@@ -2,7 +2,7 @@
 
 const VALID_UCI_RE = /^[a-h][1-8][a-h][1-8][qrbn]?$/;
 const VALID_SQ_RE = /^[a-h][1-8]$/;
-const ARROW_KEYS = ['d15', 'd10', 'd5', 'database', 'softMistake'];
+const ARROW_KEYS = ['d15', 'd10', 'd5', 'database', 'softMistake', 'sacFinder'];
 
 function sanitizeSquareList(list, limit = 16) {
   if (!Array.isArray(list)) return [];
@@ -126,6 +126,31 @@ function sanitizeSoftMistakes(raw) {
   };
 }
 
+function sanitizeSacFinder(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const candidates = Array.isArray(raw.candidates)
+    ? raw.candidates
+        .slice(0, 4)
+        .map((c) => {
+          const move = typeof c?.move === 'string' ? c.move.trim().toLowerCase() : '';
+          if (!VALID_UCI_RE.test(move)) return null;
+          return {
+            move,
+            sacPawns: Number.isFinite(Number(c.sacPawns)) ? Number(c.sacPawns) : 0,
+            sacPiece: typeof c.sacPiece === 'string' ? c.sacPiece.slice(0, 2) : '',
+            evalLabel: typeof c.evalLabel === 'string' ? c.evalLabel.slice(0, 12) : '',
+          };
+        })
+        .filter(Boolean)
+    : [];
+
+  return {
+    loading: Boolean(raw.loading),
+    status: typeof raw.status === 'string' ? raw.status.slice(0, 80) : '',
+    candidates,
+  };
+}
+
 function sanitizeStreamerState(raw) {
   if (!raw || typeof raw !== 'object') {
     return {
@@ -141,6 +166,7 @@ function sanitizeStreamerState(raw) {
       arrowShow: { d15: true, d10: true, d5: true },
       superMode: null,
       softMistakes: null,
+      sacFinder: null,
       updatedAt: Date.now(),
     };
   }
@@ -171,6 +197,7 @@ function sanitizeStreamerState(raw) {
     },
     superMode: sanitizeSuperMode(raw.superMode),
     softMistakes: sanitizeSoftMistakes(raw.softMistakes),
+    sacFinder: sanitizeSacFinder(raw.sacFinder),
     updatedAt: Number.isFinite(Number(raw.updatedAt)) ? Number(raw.updatedAt) : Date.now(),
   };
 }
