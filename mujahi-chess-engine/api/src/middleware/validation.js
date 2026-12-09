@@ -253,11 +253,18 @@ function validateSoftMistakesBody(config) {
 
 const ALLOWED_SAC_FINDER_FIELDS = new Set([
   'fen',
+  'mode',
   'maxDropCp',
   'minAdvantageCp',
   'maxResults',
   'timeoutMs',
 ]);
+
+const SAC_FINDER_MODE_DEFAULTS = {
+  strict: 15,
+  balanced: 35,
+  pure: null,
+};
 
 function validateSacrificesBody(config) {
   return (req, res, next) => {
@@ -270,7 +277,7 @@ function validateSacrificesBody(config) {
       for (const key of Object.keys(body)) {
         if (!ALLOWED_SAC_FINDER_FIELDS.has(key)) {
           throw new ValidationError(
-            `Unsupported parameter "${key}". Allowed parameters: fen, maxDropCp, minAdvantageCp, maxResults, timeoutMs.`,
+            `Unsupported parameter "${key}". Allowed parameters: fen, mode, maxDropCp, minAdvantageCp, maxResults, timeoutMs.`,
             'UNSUPPORTED_PARAMETER'
           );
         }
@@ -281,13 +288,22 @@ function validateSacrificesBody(config) {
         throw new ValidationError(fenResult.error, 'INVALID_FEN');
       }
 
-      const maxDropCp = body.maxDropCp === undefined ? 15 : Number(body.maxDropCp);
-      const minAdvantageCp = body.minAdvantageCp === undefined ? 35 : Number(body.minAdvantageCp);
+      const mode = body.mode === undefined ? 'balanced' : String(body.mode).trim().toLowerCase();
+      if (!Object.prototype.hasOwnProperty.call(SAC_FINDER_MODE_DEFAULTS, mode)) {
+        throw new ValidationError('"mode" must be one of: strict, balanced, pure.', 'INVALID_MODE');
+      }
+
+      let maxDropCp = SAC_FINDER_MODE_DEFAULTS[mode];
+      if (mode !== 'pure' && body.maxDropCp !== undefined && body.maxDropCp !== null) {
+        maxDropCp = Number(body.maxDropCp);
+        if (!Number.isInteger(maxDropCp) || maxDropCp < 0 || maxDropCp > 500) {
+          throw new ValidationError('"maxDropCp" must be an integer between 0 and 500.', 'INVALID_RANGE');
+        }
+      }
+
+      const minAdvantageCp = body.minAdvantageCp === undefined ? 1 : Number(body.minAdvantageCp);
       const maxResults = body.maxResults === undefined ? 4 : Number(body.maxResults);
 
-      if (!Number.isInteger(maxDropCp) || maxDropCp < 0 || maxDropCp > 100) {
-        throw new ValidationError('"maxDropCp" must be an integer between 0 and 100.', 'INVALID_RANGE');
-      }
       if (!Number.isInteger(minAdvantageCp) || minAdvantageCp < 0 || minAdvantageCp > 500) {
         throw new ValidationError('"minAdvantageCp" must be an integer between 0 and 500.', 'INVALID_RANGE');
       }
@@ -300,6 +316,7 @@ function validateSacrificesBody(config) {
       req.validatedSacrifices = {
         fen: fenResult.fen,
         sideToMove: fenResult.sideToMove,
+        mode,
         maxDropCp,
         minAdvantageCp,
         maxResults,

@@ -244,7 +244,7 @@ function createAnalyzeRouter(engineManager, requestQueue, config, licenseAuth = 
     }
   });
 
-  // On-demand sacrifice finder scan (SEE hanging piece check -> searchmoves verification @ depth 10)
+  // On-demand sacrifice finder scan (SEE hanging piece check -> searchmoves verification @ depth 12)
   router.post(
     '/sacrifices',
     validateSacrificesBody(config),
@@ -259,10 +259,10 @@ function createAnalyzeRouter(engineManager, requestQueue, config, licenseAuth = 
       res.on('close', onClose);
 
       try {
-        const { fen, sideToMove, maxDropCp, minAdvantageCp, maxResults, timeoutMs } =
+        const { fen, sideToMove, mode, maxDropCp, minAdvantageCp, maxResults, timeoutMs } =
           req.validatedSacrifices;
         const maxAllowed = req.engineAuth?.maxAllowedDepth || config.engine.maxDepth;
-        const stage2Depth = Math.min(10, config.engine.maxDepth, maxAllowed);
+        const stage2Depth = Math.min(12, config.engine.maxDepth, maxAllowed);
         const stage1Depth = Math.min(8, stage2Depth);
 
         const scan = await requestQueue.enqueueTask({
@@ -272,6 +272,7 @@ function createAnalyzeRouter(engineManager, requestQueue, config, licenseAuth = 
             runSacFinderScan({
               fen,
               sideToMove,
+              mode,
               maxDropCp,
               minAdvantageCp,
               maxResults,
@@ -300,6 +301,7 @@ function createAnalyzeRouter(engineManager, requestQueue, config, licenseAuth = 
           tag: status.pinnedTag,
           fen,
           sideToMove,
+          mode,
           maxDropCp,
           minAdvantageCp,
           maxResults,

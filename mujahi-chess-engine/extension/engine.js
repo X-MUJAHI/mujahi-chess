@@ -1719,14 +1719,29 @@ async function findSoftMistakes() {
 
 // --- SAC FINDER (ON-DEMAND SACRIFICE SCANNER) ---
 const SAC_SEE_VALUES = { p: 1, n: 3, b: 3, r: 5, q: 9, k: 99 };
+const SAC_PIECE_VALUES = { p: 1, n: 3, b: 3, r: 5, q: 9, k: 0 };
+const SAC_PIECE_TYPES = ['p', 'n', 'b', 'r', 'q'];
 const SAC_PIECE_NAMES = { n: 'N', b: 'B', r: 'R', q: 'Q', p: 'P', k: 'K' };
+const SAC_FINDER_MODES = {
+    strict: { mode: 'strict', maxDropCp: 15, minAdvantageCp: 1 },
+    balanced: { mode: 'balanced', maxDropCp: 35, minAdvantageCp: 1 },
+    pure: { mode: 'pure', maxDropCp: null, minAdvantageCp: 1 }
+};
+
+function normalizeSacFinderMode(rawMode) {
+    if (rawMode === 'strict' || rawMode === 'balanced' || rawMode === 'pure') return rawMode;
+    return 'balanced';
+}
 
 function getSacFinderConfig() {
     const cfg = window.chessHelper || {};
+    const mode = normalizeSacFinderMode(cfg.sacFinder?.mode || localStorage.getItem('ch_sac_finder_mode'));
+    const policy = SAC_FINDER_MODES[mode];
     return {
         enabled: cfg.masterToggle !== false && !!cfg.superModeEnabled && !!cfg.superModeFeatures?.sacFinder,
-        maxDropCp: 15,
-        minAdvantageCp: 35,
+        mode: policy.mode,
+        maxDropCp: policy.maxDropCp,
+        minAdvantageCp: policy.minAdvantageCp,
         maxResults: 4
     };
 }
@@ -1964,7 +1979,150 @@ function seeGainBySide(board, targetIdx, firstColor) {
     return best;
 }
 
-function findBoardSacrificeCandidates(fen) {
+function applyUciMoveToSacBoard(board, uci) {
+    if (!board || !uci || uci.length < 4) return null;
+    const fromIdx = squareToIndex(uci.slice(0, 2));
+    const toIdx = squareToIndex(uci.slice(2, 4));
+    const promo = uci.length >= 5 && 'qrbn'.includes(uci[4]) ? uci[4] : null;
+    if (fromIdx < 0 || toIdx < 0) return null;
+    const moving = board[fromIdx];
+    if (!moving) return null;
+
+    let epCaptureIdx = -1;
+    if (moving.type === 'p' && (fromIdx % 8) !== (toIdx % 8) && !board[toIdx]) {
+        const capIdx = Math.floor(fromIdx / 8) * 8 + (toIdx % 8);
+        if (board[capIdx]?.type === 'p' && board[capIdx]?.color !== moving.color) {
+            epCaptureIdx = capIdx;
+        }
+    }
+
+    let rookFromIdx = -1;
+    let rookToIdx = -1;
+    if (moving.type === 'k' && Math.abs((toIdx % 8) - (fromIdx % 8)) === 2) {
+        const rankBase = Math.floor(fromIdx / 8) * 8;
+        if ((toIdx % 8) === 6) {
+            rookFromIdx = rankBase + 7;
+            rookToIdx = rankBase + 5;
+        } else if ((toIdx % 8) === 2) {
+            rookFromIdx = rankBase;
+            rookToIdx = rankBase + 3;
+        }
+    }
+
+    return applySacMoveToBoard(board, fromIdx, toIdx, { promo, epCaptureIdx, rookFromIdx, rookToIdx });
+}
+
+function computeSacMaterialDiff(board, moverColor) {
+    let diff = 0;
+    for (let i = 0; i < 64; i++) {
+        const p = board[i];
+        if (!p) continue;
+        const val = SAC_PIECE_VALUES[p.type] || 0;
+        diff += p.color === moverColor ? val : -val;
+    }
+    return diff;
+}
+
+function analyzeSacPvTradeoff(fen, pv, sacInfo = null) {
+    const board = fenToPieceBoard(fen);
+    const activeColor = (String(fen || '').trim().split(/\s+/)[1] || 'w') === 'b' ? 'b' : 'w';
+    if (!board || !Array.isArray(pv) || !pv.length) {
+        return {
+            pvAccepted: false,
+            dipPawns: 0,
+            regainedPawns: 0,
+            netTradePawns: 0,
+            tradeKind: sacInfo ? 'bait' : 'attack'
+        };
+    }
+
+    const startDiff = computeSacMaterialDiff(board, activeColor);
+    let sim = board;
+    let afterMoveDiff = startDiff;
+    let prevDiff = startDiff;
+    let minDuringTrade = startDiff;
+    let tradeCapturedByEnemy = false;
+    let regainedAfterTrade = 0;
+    let firstEnemyCaptured = false;
+
+    for (let ply = 0; ply < pv.length && ply < 12; ply++) {
+        const next = applyUciMoveToSacBoard(sim, pv[ply]);
+        if (!next) break;
+        sim = next;
+        const diff = computeSacMaterialDiff(sim, activeColor);
+
+        if (ply === 0) {
+            afterMoveDiff = diff;
+            minDuringTrade = diff;
+            prevDiff = diff;
+            continue;
+        }
+
+        if (ply % 2 === 1) {
+            if (diff < prevDiff) {
+                if (ply === 1) firstEnemyCaptured = true;
+                tradeCapturedByEnemy = true;
+                minDuringTrade = Math.min(minDuringTrade, diff);
+            }
+        } else if (tradeCapturedByEnemy) {
+            regainedAfterTrade = Math.max(regainedAfterTrade, diff - minDuringTrade);
+        }
+
+        prevDiff = diff;
+    }
+
+    const finalDiff = prevDiff;
+    const dipFromStart = tradeCapturedByEnemy ? Math.max(0, startDiff - minDuringTrade) : 0;
+    const dipFromAfterMove = tradeCapturedByEnemy ? Math.max(0, afterMoveDiff - minDuringTrade) : 0;
+    const dipPawns = Math.max(dipFromStart, dipFromAfterMove);
+    const regainedPawns = tradeCapturedByEnemy ? Math.max(0, regainedAfterTrade) : 0;
+    const netTradePawns = finalDiff - startDiff;
+
+    let tradeKind = 'attack';
+    if (regainedPawns >= 1 && netTradePawns >= 0) {
+        tradeKind = 'regain+';
+    } else if (regainedPawns >= 1) {
+        tradeKind = 'regain';
+    } else if (!tradeCapturedByEnemy && sacInfo) {
+        tradeKind = 'bait';
+    }
+
+    return {
+        pvAccepted: firstEnemyCaptured || tradeCapturedByEnemy,
+        dipPawns,
+        regainedPawns,
+        netTradePawns,
+        tradeKind
+    };
+}
+
+function selectBalancedSacCandidates(entries, limit = 16) {
+    const byScoreDesc = [...entries].sort((a, b) => b.priority - a.priority || b.sacPawns - a.sacPawns);
+    const pawns = byScoreDesc.filter(e => e.sacPawns === 1);
+    const minors = byScoreDesc.filter(e => e.sacPawns >= 2 && e.sacPawns <= 3);
+    const majors = byScoreDesc.filter(e => e.sacPawns >= 4);
+
+    const picked = [];
+    const seen = new Set();
+    const addFrom = (arr, cap) => {
+        let added = 0;
+        for (const item of arr) {
+            if (picked.length >= limit || added >= cap) break;
+            if (seen.has(item.move)) continue;
+            seen.add(item.move);
+            picked.push(item);
+            added++;
+        }
+    };
+
+    addFrom(pawns, 6);
+    addFrom(minors, 6);
+    addFrom(majors, 4);
+    addFrom(byScoreDesc, limit);
+    return picked;
+}
+
+function findBoardSacrificeCandidates(fen, { limit = 16 } = {}) {
     const pos = generateLegalMovesFromFen(fen);
     if (!pos || !pos.moves.length) return { activeColor: pos?.activeColor || 'w', sacMoves: [], sacMap: new Map() };
 
@@ -1981,8 +2139,9 @@ function findBoardSacrificeCandidates(fen) {
     const sacEntries = [];
     for (const move of moves) {
         const movedType = move.promo || move.movedPiece.type;
+        const isCheck = isKingInCheckOnBoard(move.afterBoard, enemyColor);
         const landingLoss = seeGainBySide(move.afterBoard, move.toIdx, enemyColor);
-        const directNetSac = ['n', 'b', 'r', 'q'].includes(movedType)
+        const directNetSac = SAC_PIECE_TYPES.includes(movedType)
             ? Math.max(0, landingLoss - move.capturedValue)
             : 0;
 
@@ -1992,50 +2151,59 @@ function findBoardSacrificeCandidates(fen) {
         for (let idx = 0; idx < 64; idx++) {
             if (idx === move.toIdx) continue;
             const p = move.afterBoard[idx];
-            if (!p || p.color !== activeColor || !['n', 'b', 'r', 'q'].includes(p.type)) continue;
+            if (!p || p.color !== activeColor || !SAC_PIECE_TYPES.includes(p.type)) continue;
             const afterSee = seeGainBySide(move.afterBoard, idx, enemyColor);
             const net = afterSee - move.capturedValue;
-            if (net < 2) continue;
+            if (net < 1) continue;
             const beforePiece = board[idx];
             const beforeSee = (beforePiece && beforePiece.color === activeColor && beforePiece.type === p.type)
                 ? getBeforeSee(idx)
                 : 0;
-            if (net > bestExposedSac || (net === bestExposedSac && afterSee > beforeSee && !exposedNewlyHung)) {
+            const newlyHung = afterSee > beforeSee;
+            if (net === 1 && !newlyHung) continue;
+            if (net > bestExposedSac || (net === bestExposedSac && newlyHung && !exposedNewlyHung)) {
                 bestExposedSac = net;
                 exposedType = p.type;
-                exposedNewlyHung = afterSee > beforeSee;
+                exposedNewlyHung = newlyHung;
             }
         }
 
-        if (directNetSac >= 2) {
+        const tacticalBonus =
+            (isCheck ? 55 : 0) +
+            (move.capturedValue > 0 ? 30 + move.capturedValue * 4 : 0) +
+            (move.promo ? 20 : 0);
+
+        if (directNetSac >= 1) {
+            const oversizePenalty = Math.max(0, directNetSac - 3) * 4;
             sacEntries.push({
                 move: move.uci,
                 sacPawns: directNetSac,
                 sacPiece: movedType,
                 sacKind: 'direct',
-                priority: 300 + directNetSac * 10
+                priority: 300 + tacticalBonus + Math.min(directNetSac, 3) * 8 - oversizePenalty
             });
-        } else if (bestExposedSac >= 2 && exposedNewlyHung) {
+        } else if (bestExposedSac >= 1 && exposedNewlyHung) {
+            const oversizePenalty = Math.max(0, bestExposedSac - 3) * 4;
             sacEntries.push({
                 move: move.uci,
                 sacPawns: bestExposedSac,
                 sacPiece: exposedType,
                 sacKind: 'exposed',
-                priority: 200 + bestExposedSac * 10
+                priority: 220 + tacticalBonus + Math.min(bestExposedSac, 3) * 8 - oversizePenalty
             });
-        } else if (bestExposedSac >= 3) {
+        } else if (bestExposedSac >= 2) {
+            const oversizePenalty = Math.max(0, bestExposedSac - 3) * 4;
             sacEntries.push({
                 move: move.uci,
                 sacPawns: bestExposedSac,
                 sacPiece: exposedType,
                 sacKind: 'hanging',
-                priority: 100 + bestExposedSac * 10
+                priority: 120 + tacticalBonus + Math.min(bestExposedSac, 3) * 6 - oversizePenalty
             });
         }
     }
 
-    sacEntries.sort((a, b) => b.priority - a.priority || b.sacPawns - a.sacPawns);
-    const trimmed = sacEntries.slice(0, 10);
+    const trimmed = selectBalancedSacCandidates(sacEntries, limit);
     const sacMap = new Map(trimmed.map(item => [item.move, item]));
     return { activeColor, sacMoves: trimmed.map(item => item.move), sacMap };
 }
@@ -2062,11 +2230,18 @@ function getMoverScoreFromLocalLine(line, activeColor) {
     return { type: 'cp', cp: whiteCp * povFactor, whiteCp, mate: null, whiteMate: null };
 }
 
-function finalizeSacFinderCandidates(lines, bestMoveHint, activeColor, sacMap, cfg) {
+function finalizeSacFinderCandidates(fen, lines, bestMoveHint, activeColor, sacMap, cfg) {
+    const mode = normalizeSacFinderMode(cfg?.mode);
+    const minAdvantageCp = Number.isFinite(Number(cfg?.minAdvantageCp)) ? Number(cfg.minAdvantageCp) : 1;
+    const maxDropCp = mode === 'pure'
+        ? null
+        : (Number.isFinite(Number(cfg?.maxDropCp)) ? Number(cfg.maxDropCp) : (mode === 'strict' ? 15 : 35));
+    const maxResults = Number.isInteger(Number(cfg?.maxResults)) ? Number(cfg.maxResults) : 4;
+
     const sorted = (Array.isArray(lines) ? lines : [])
         .filter(l => l && l.move)
         .sort((a, b) => (a.multipv || 999) - (b.multipv || 999));
-    if (!sorted.length) return { candidates: [], reason: 'no_moves' };
+    if (!sorted.length) return { candidates: [], reason: 'no_moves', mode };
 
     let anchorLine = sorted[0];
     let anchorScore = getMoverScoreFromLocalLine(anchorLine, activeColor);
@@ -2084,12 +2259,12 @@ function finalizeSacFinderCandidates(lines, bestMoveHint, activeColor, sacMap, c
         }
     }
 
-    if (!anchorScore) return { candidates: [], reason: 'no_score' };
-    if (anchorScore.type === 'cp' && anchorScore.cp < cfg.minAdvantageCp) {
-        return { candidates: [], reason: 'not_better_position' };
+    if (!anchorScore) return { candidates: [], reason: 'no_score', mode };
+    if (anchorScore.type === 'cp' && anchorScore.cp < minAdvantageCp) {
+        return { candidates: [], reason: 'not_better_position', mode };
     }
     if (anchorScore.type === 'mate' && anchorScore.mate <= 0) {
-        return { candidates: [], reason: 'not_better_position' };
+        return { candidates: [], reason: 'not_better_position', mode };
     }
 
     const matches = [];
@@ -2108,18 +2283,27 @@ function finalizeSacFinderCandidates(lines, bestMoveHint, activeColor, sacMap, c
         let evalLabel = '';
         if (score.type === 'mate') {
             if (score.mate <= 0) continue;
-            if (anchorScore.type === 'mate' && anchorScore.mate > 0 && score.mate > anchorScore.mate + 2) continue;
+            if (mode !== 'pure' && anchorScore.type === 'mate' && anchorScore.mate > 0 && score.mate > anchorScore.mate + (mode === 'strict' ? 1 : 3)) continue;
             evalPawns = score.whiteMate > 0 ? 99 : -99;
             evalLabel = `#${Math.abs(score.mate)}`;
             dropCp = -500;
         } else {
-            if (score.cp < cfg.minAdvantageCp) continue;
-            if (anchorScore.type === 'mate' && anchorScore.mate > 0) continue;
-            dropCp = Math.round(anchorScore.cp - score.cp);
-            if (dropCp > cfg.maxDropCp) continue;
+            if (score.cp < minAdvantageCp) continue;
+            if (anchorScore.type === 'mate' && anchorScore.mate > 0) {
+                if (mode !== 'pure' || score.cp < 300) continue;
+                dropCp = Math.max(0, 9900 - score.cp);
+            } else {
+                dropCp = Math.round(anchorScore.cp - score.cp);
+                if (maxDropCp !== null && dropCp > maxDropCp) continue;
+            }
             evalPawns = Number((score.whiteCp / 100).toFixed(2));
             evalLabel = `${evalPawns >= 0 ? '+' : ''}${evalPawns.toFixed(2)}`;
         }
+
+        const pvList = Array.isArray(line.pv) ? line.pv.slice(0, 10) : [line.move];
+        const tradeoff = fen
+            ? analyzeSacPvTradeoff(fen, pvList, sacInfo)
+            : { pvAccepted: false, dipPawns: 0, regainedPawns: 0, netTradePawns: 0, tradeKind: 'attack' };
 
         matches.push({
             move: line.move,
@@ -2127,29 +2311,56 @@ function finalizeSacFinderCandidates(lines, bestMoveHint, activeColor, sacMap, c
             sacPiece: sacInfo.sacPiece,
             sacKind: sacInfo.sacKind,
             dropCp,
+            moverEvalCp: score.type === 'cp' ? score.cp : (9900 - score.mate * 10),
             evalCp: score.whiteCp ?? null,
             evalPawns,
             mate: score.type === 'mate' ? score.mate : null,
-            evalLabel
+            evalLabel,
+            pv: pvList.slice(0, 8),
+            pvAccepted: tradeoff.pvAccepted,
+            dipPawns: tradeoff.dipPawns,
+            regainedPawns: tradeoff.regainedPawns,
+            netTradePawns: tradeoff.netTradePawns,
+            tradeKind: tradeoff.tradeKind
         });
     }
 
     matches.sort((a, b) => {
+        const aMate = a.mate !== null && a.mate > 0 ? 1 : 0;
+        const bMate = b.mate !== null && b.mate > 0 ? 1 : 0;
+        if (aMate !== bMate) return bMate - aMate;
+
+        if (mode === 'pure') {
+            const aRegainTier = a.regainedPawns >= a.sacPawns ? 0 : (a.regainedPawns > 0 ? 1 : 2);
+            const bRegainTier = b.regainedPawns >= b.sacPawns ? 0 : (b.regainedPawns > 0 ? 1 : 2);
+            if (aRegainTier !== bRegainTier) return aRegainTier - bRegainTier;
+            if (b.moverEvalCp !== a.moverEvalCp) return b.moverEvalCp - a.moverEvalCp;
+            return b.sacPawns - a.sacPawns;
+        }
+
+        if (mode === 'balanced') {
+            const aScore = a.dropCp - (a.regainedPawns >= a.sacPawns ? 12 : (a.regainedPawns > 0 ? 6 : 0));
+            const bScore = b.dropCp - (b.regainedPawns >= b.sacPawns ? 12 : (b.regainedPawns > 0 ? 6 : 0));
+            if (aScore !== bScore) return aScore - bScore;
+        }
+
         if (a.dropCp !== b.dropCp) return a.dropCp - b.dropCp;
+        if (b.regainedPawns !== a.regainedPawns) return b.regainedPawns - a.regainedPawns;
         return b.sacPawns - a.sacPawns;
     });
 
     return {
-        candidates: matches.slice(0, cfg.maxResults),
-        reason: matches.length ? 'ok' : 'no_sac_keeps_eval'
+        candidates: matches.slice(0, maxResults),
+        reason: matches.length ? 'ok' : 'no_sac_keeps_eval',
+        mode
     };
 }
 
 function sacFinderReasonMessage(reason) {
-    if (reason === 'no_board_sacs') return 'No hanging piece sacrifices available';
-    if (reason === 'not_better_position') return 'Need a better position (+0.35 or more)';
+    if (reason === 'no_board_sacs') return 'No hanging pawn/piece sacrifices available';
+    if (reason === 'not_better_position') return 'Need a positive evaluation (> +0.00)';
     if (reason === 'terminal') return 'Game position is terminal';
-    return 'No sacrifice keeps evaluation without dropping';
+    return 'No sacrifice keeps eval > 0 in selected mode';
 }
 
 function buildSacFinderChip(cand, state) {
@@ -2157,9 +2368,15 @@ function buildSacFinderChip(cand, state) {
     btn.type = 'button';
     btn.className = `ch-sac-finder-chip${sacFinderSelectedMove === cand.move ? ' is-active' : ''}`;
     const pieceLabel = SAC_PIECE_NAMES[cand.sacPiece] || '';
-    const sacLabel = `−${cand.sacPawns}${pieceLabel}`;
+    const regainTag = Number(cand.regainedPawns) >= 1 ? '↺' : '';
+    const sacLabel = `−${cand.sacPawns}${pieceLabel}${regainTag}`;
     const evalLabel = cand.evalLabel || (cand.mate ? `#${Math.abs(cand.mate)}` : `${Number(cand.evalPawns || 0) >= 0 ? '+' : ''}${Number(cand.evalPawns || 0).toFixed(2)}`);
-    btn.title = `${fmtMoveArrow(cand.move)}: hangs ${cand.sacPawns} mat (${pieceLabel || 'piece'}) · eval ${evalLabel} (click to play move)`;
+    const hangKindText = cand.sacKind === 'exposed' || cand.sacKind === 'hanging' ? 'indirect hang' : 'direct sac';
+    const tradeText = Number(cand.regainedPawns) >= 1
+        ? ` · wins back ${cand.regainedPawns} mat after trade-off`
+        : (cand.tradeKind === 'bait' ? ' · bait (capture loses)' : '');
+    const pvPreview = Array.isArray(cand.pv) && cand.pv.length > 1 ? ` · pv ${cand.pv.slice(0, 4).map(fmtMoveArrow).join(' ')}` : '';
+    btn.title = `${fmtMoveArrow(cand.move)}: ${hangKindText} (${cand.sacPawns} ${pieceLabel || 'mat'})${tradeText} · eval ${evalLabel}${pvPreview} (click to play)`;
 
     const moveEl = document.createElement('strong');
     moveEl.textContent = fmtMoveArrow(cand.move);
@@ -2259,8 +2476,8 @@ function renderSacFinderState(state = sacFinderLastState) {
 
     if (card) card.style.display = 'block';
     if (dock) dock.style.display = window.chessHelper?.streamerProof ? 'none' : 'block';
-    if (sourceEl) sourceEl.textContent = state.sourceLabel ? `· ${state.sourceLabel}` : '';
-    if (dockRange) dockRange.textContent = state.sourceLabel ? `SAC · ${state.sourceLabel}` : 'SAC';
+    if (sourceEl) sourceEl.textContent = state.sourceLabel ? `· ${cfg.mode} · ${state.sourceLabel}` : `· ${cfg.mode}`;
+    if (dockRange) dockRange.textContent = state.sourceLabel ? `SAC (${cfg.mode}) · ${state.sourceLabel}` : `SAC (${cfg.mode})`;
 
     if (findBtn) {
         findBtn.disabled = Boolean(state.loading);
@@ -2350,6 +2567,7 @@ function fetchMujahiSacFinder(fen, cfg, signal) {
             type: 'MUJAHI_SAC_FINDER',
             baseUrl,
             fen,
+            mode: cfg.mode,
             maxDropCp: cfg.maxDropCp,
             minAdvantageCp: cfg.minAdvantageCp,
             maxResults: cfg.maxResults,
@@ -2376,7 +2594,7 @@ function fetchMujahiSacFinder(fen, cfg, signal) {
 }
 
 async function runLocalWasmSacFinder(fen, cfg, signal) {
-    const { activeColor, sacMoves, sacMap } = findBoardSacrificeCandidates(fen);
+    const { activeColor, sacMoves, sacMap } = findBoardSacrificeCandidates(fen, { limit: 16 });
     if (!sacMoves.length) {
         return { candidates: [], reason: 'no_board_sacs', sourceLabel: 'SF19 Local' };
     }
@@ -2395,7 +2613,7 @@ async function runLocalWasmSacFinder(fen, cfg, signal) {
     }
 
     if (bestBaselineScore) {
-        if (bestBaselineScore.type === 'cp' && bestBaselineScore.cp < cfg.minAdvantageCp - 25) {
+        if (bestBaselineScore.type === 'cp' && bestBaselineScore.cp < cfg.minAdvantageCp - 30) {
             return { candidates: [], reason: 'not_better_position', sourceLabel: 'SF19 Local' };
         }
         if (bestBaselineScore.type === 'mate' && bestBaselineScore.mate <= 0) {
@@ -2407,7 +2625,7 @@ async function runLocalWasmSacFinder(fen, cfg, signal) {
         ? [bestMoveHint, ...sacMoves]
         : [...sacMoves];
     const stage2 = await runLocalWasmMultiPv(fen, {
-        depth: 10,
+        depth: 12,
         multiPv: searchMoves.length,
         searchMoves,
         signal
@@ -2416,6 +2634,7 @@ async function runLocalWasmSacFinder(fen, cfg, signal) {
         return { candidates: [], reason: 'terminal', sourceLabel: 'SF19 Local' };
     }
     const out = finalizeSacFinderCandidates(
+        fen,
         stage2?.lines || [],
         bestMoveHint,
         activeColor,
@@ -2453,7 +2672,7 @@ async function findSacFinder() {
     window.clearArrow?.('sacFinder');
 
     const provider = getEngineProvider();
-    const cacheKey = `${provider}|${fen}|${cfg.maxDropCp}|${cfg.minAdvantageCp}|${cfg.maxResults}`;
+    const cacheKey = `${provider}|${fen}|${cfg.mode}|${cfg.maxDropCp}|${cfg.minAdvantageCp}|${cfg.maxResults}`;
     const cached = sacFinderCache.get(cacheKey);
     if (cached) {
         renderSacFinderState({ fen, ...cached });

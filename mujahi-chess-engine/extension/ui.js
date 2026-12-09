@@ -23,6 +23,8 @@ function readIntRange(key, fallback, min, max) {
 const _savedSoftMistakesMinCp = readIntRange('ch_soft_mistakes_min_cp', 25, 10, 300);
 const _savedSoftMistakesMaxCp = Math.max(_savedSoftMistakesMinCp, readIntRange('ch_soft_mistakes_max_cp', 85, 20, 400));
 const _savedSoftMistakesCount = readIntRange('ch_soft_mistakes_count', 3, 1, 4);
+const _savedSacFinderModeRaw = localStorage.getItem('ch_sac_finder_mode') || 'balanced';
+const _savedSacFinderMode = ['strict', 'balanced', 'pure'].includes(_savedSacFinderModeRaw) ? _savedSacFinderModeRaw : 'balanced';
 function normalizeEngineProvider(provider) {
     if (provider === 'wasm') return 'wasm';
     if (provider === 'mujahi') return 'mujahi';
@@ -93,6 +95,9 @@ window.chessHelper = {
         minDropCp: _savedSoftMistakesMinCp,
         maxDropCp: _savedSoftMistakesMaxCp,
         maxResults: _savedSoftMistakesCount
+    },
+    sacFinder: {
+        mode: _savedSacFinderMode
     },
     arrows: {
         d15: { depth: _savedD15, show: _savedShowD15, color: '#4ade80' },
@@ -1343,6 +1348,20 @@ function initUI() {
                 </div>
                 <p class="ch-autoplay-delay-note" id="ch-soft-mistakes-settings-note">Enable "Soft mistake finder" above, then click Find on the main panel whenever you want mild mistakes.</p>
             </section>
+            <section class="ch-super-settings-group ch-super-options-group ch-soft-mistakes-settings-group">
+                <div class="ch-super-settings-group-title">SAC FINDER (on-demand)</div>
+                <div class="ch-soft-mistakes-settings-options" id="ch-sac-finder-settings-options" data-disabled="${window.chessHelper.superModeFeatures.sacFinder ? 'false' : 'true'}">
+                    <label class="ch-autoplay-source-field" for="ch-sac-finder-mode">
+                        <span>Evaluation rule</span>
+                        <select id="ch-sac-finder-mode" class="ch-autoplay-source-select">
+                            <option value="strict" ${_savedSacFinderMode === 'strict' ? 'selected' : ''}>Strict (eval &gt; 0, drop &le; 0.15)</option>
+                            <option value="balanced" ${_savedSacFinderMode === 'balanced' ? 'selected' : ''}>Balanced (eval &gt; 0, drop &le; 0.35)</option>
+                            <option value="pure" ${_savedSacFinderMode === 'pure' ? 'selected' : ''}>Pure &gt; 0 (any trade-off &gt; +0.00)</option>
+                        </select>
+                    </label>
+                </div>
+                <p class="ch-autoplay-delay-note" id="ch-sac-finder-settings-note">Finds pawn-to-queen direct or indirect hangs keeping eval &gt; 0 (Depth 12 scan).</p>
+            </section>
             <div class="ch-super-settings-actions">
                 <button type="button" class="ch-btn ch-btn-secondary" id="ch-supermode-review">Review this session</button>
                 <button type="button" class="ch-btn ch-btn-secondary" id="ch-supermode-clear" title="Turn off all SuperMode overlays">Clear all</button>
@@ -1896,6 +1915,35 @@ function setupButtonEvents() {
     softMistakesMaxInput.addEventListener('change', saveSoftMistakesConfig, { signal });
     softMistakesCountSelect.addEventListener('change', saveSoftMistakesConfig, { signal });
 
+    const sacFinderSettingsOptions = uiEl('ch-sac-finder-settings-options');
+    const sacFinderModeSelect = uiEl('ch-sac-finder-mode');
+    const sacFinderSettingsNote = uiEl('ch-sac-finder-settings-note');
+    const sacModeDescription = (mode) => {
+        if (mode === 'strict') return 'Strict: keeps eval > 0.00 with max 0.15 pawn drop from best move.';
+        if (mode === 'pure') return 'Pure > 0: shows any pawn-to-queen sac/bait where trade-off stays > +0.00.';
+        return 'Balanced: keeps eval > 0.00 (up to 0.35 drop) and prioritizes piece-regain trade-offs.';
+    };
+    const syncSacFinderSettingsAvailability = () => {
+        if (sacFinderSettingsOptions) {
+            sacFinderSettingsOptions.dataset.disabled = String(!window.chessHelper.superModeFeatures.sacFinder);
+        }
+        if (sacFinderSettingsNote) {
+            const curMode = window.chessHelper.sacFinder?.mode || 'balanced';
+            sacFinderSettingsNote.textContent = sacModeDescription(curMode);
+        }
+    };
+    syncSacFinderSettingsAvailability();
+    if (sacFinderModeSelect) {
+        sacFinderModeSelect.addEventListener('change', () => {
+            const mode = ['strict', 'balanced', 'pure'].includes(sacFinderModeSelect.value) ? sacFinderModeSelect.value : 'balanced';
+            sacFinderModeSelect.value = mode;
+            window.chessHelper.sacFinder = { mode };
+            localStorage.setItem('ch_sac_finder_mode', mode);
+            syncSacFinderSettingsAvailability();
+            if (window.chessHelperEngine?.refreshSacFinderCard) window.chessHelperEngine.refreshSacFinderCard();
+        }, { signal });
+    }
+
     superSettingsOverlay.querySelectorAll('[data-super-feature]').forEach(input => {
         input.addEventListener('change', (e) => {
             const key = e.target.dataset.superFeature;
@@ -1908,6 +1956,7 @@ function setupButtonEvents() {
                 if (window.chessHelperEngine?.refreshSoftMistakesCard) window.chessHelperEngine.refreshSoftMistakesCard();
             }
             if (key === 'sacFinder') {
+                syncSacFinderSettingsAvailability();
                 if (!e.target.checked) window.clearArrow('sacFinder');
                 if (window.chessHelperEngine?.refreshSacFinderCard) window.chessHelperEngine.refreshSacFinderCard();
             }
@@ -1953,6 +2002,7 @@ function setupButtonEvents() {
             input.checked = false;
         });
         syncSoftMistakesSettingsAvailability();
+        syncSacFinderSettingsAvailability();
         window.clearArrow('softMistake');
         window.clearArrow('sacFinder');
         if (window.chessHelperEngine?.refreshSoftMistakesCard) window.chessHelperEngine.refreshSoftMistakesCard();
