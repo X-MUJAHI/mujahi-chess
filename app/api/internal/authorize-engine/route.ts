@@ -68,7 +68,12 @@ export async function POST(req: NextRequest) {
       (typeof body.installId === 'string' ? body.installId : '') ||
       req.headers.get('x-install-id') ||
       '';
-    const feature: EngineFeature = body.feature === 'soft-mistakes' ? 'soft-mistakes' : 'analyze';
+    const feature: EngineFeature =
+      body.feature === 'soft-mistakes'
+        ? 'soft-mistakes'
+        : body.feature === 'sac-finder'
+          ? 'sac-finder'
+          : 'analyze';
     const charge = body.charge !== false;
     const requestedMaxDepth =
       typeof body.requestedMaxDepth === 'number' && Number.isFinite(body.requestedMaxDepth)

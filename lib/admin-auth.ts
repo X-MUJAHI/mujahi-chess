@@ -17,10 +17,11 @@ function getSessionSecret(): string {
   if (process.env.ADMIN_SESSION_SECRET && process.env.ADMIN_SESSION_SECRET.trim().length >= 16) {
     return process.env.ADMIN_SESSION_SECRET.trim();
   }
-  if (!globalForAuth.__mujahiSessionSecret) {
-    globalForAuth.__mujahiSessionSecret = crypto.randomBytes(32).toString('hex');
-  }
-  return globalForAuth.__mujahiSessionSecret;
+  const seed =
+    process.env.ENGINE_AUTH_SECRET?.trim() ||
+    process.env.ADMIN_PASSWORD?.trim() ||
+    DEFAULT_PASSCODE_SCRYPT_HEX;
+  return crypto.createHmac('sha256', seed).update('mujahi-admin-session-v1').digest('hex');
 }
 
 export function verifyAdminPassword(candidate: string): boolean {

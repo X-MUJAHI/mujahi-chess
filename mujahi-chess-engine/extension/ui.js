@@ -1261,7 +1261,7 @@ function initUI() {
 
         <div style="text-align: center; font-size: 13px;">
             <p style="margin: 0 0 10px 0; color: var(--ch-text-secondary); font-weight: 500;">Want more pro tools?</p>
-            <a href="https://xndroid.store" target="_blank" style="display: block; background: var(--ch-accent-color); color: #121212; padding: 10px; border-radius: 8px; text-decoration: none; font-weight: 700; margin-bottom: 10px; transition: opacity 0.2s;">🚀 Visit xndroid.store</a>
+            <a href="https://mujahi-chess.vercel.app" target="_blank" style="display: block; background: var(--ch-accent-color); color: #121212; padding: 10px; border-radius: 8px; text-decoration: none; font-weight: 700; margin-bottom: 10px; transition: opacity 0.2s;">🚀 Visit mujahi-chess.vercel.app</a>
             <a href="https://instagram.com/im_mujahi" target="_blank" style="color: var(--ch-accent-hover); text-decoration: none; font-weight: 500; font-size: 12px;">Follow @im_mujahi on Instagram</a>
         </div>
     `;
@@ -1994,7 +1994,7 @@ function setupButtonEvents() {
     }, { signal });
 
     uiEl('ch-human-toggle').addEventListener('click', (e) => {
-        const isPremium = localStorage.getItem('ch_is_premium') === 'true';
+        const isPremium = localStorage.getItem('ch_is_premium') === 'true' || localStorage.getItem('ch_active_key') === 'UNLIMITED';
         if (!isPremium) { e.preventDefault(); window.showCustomModal('Premium Feature', 'Human Style is reserved for Premium users. Get your key to unlock stealth mode.'); }
     }, { signal });
 
@@ -2004,7 +2004,15 @@ function setupButtonEvents() {
 
     uiEl('ch-active-key-info').addEventListener('click', (e) => {
         e.preventDefault();
-        window.showCustomModal('Key Info', 'This temporary key is for moves 60 and depth 7. You can get temporary keys or buy Premium keys from our website.');
+        const activeKey = localStorage.getItem('ch_active_key');
+        const isPremium = localStorage.getItem('ch_is_premium') === 'true' || activeKey === 'UNLIMITED';
+        if (activeKey === 'UNLIMITED') {
+            window.showCustomModal('Key Info', 'Master key UNLIMITED is active with unlimited moves and full engine depth.');
+        } else if (isPremium) {
+            window.showCustomModal('Key Info', 'This Premium key provides unlimited moves and full engine depth.');
+        } else {
+            window.showCustomModal('Key Info', 'This temporary key is for moves 60 and depth 7. You can get temporary keys or buy Premium keys from our website.');
+        }
     }, { signal });
 
     uiEl('ch-active-key-remove').addEventListener('click', (e) => {
@@ -2025,8 +2033,8 @@ function setupButtonEvents() {
         if (window.chessHelperEngine?.syncInstallProfile) window.chessHelperEngine.syncInstallProfile(0, true);
     }, { signal });
 
-    uiEl('ch-btn-get-key').addEventListener('click', () => window.open('https://xndroid.store/ads-page-placeholder', '_blank'), { signal });
-    uiEl('ch-btn-buy-premium').addEventListener('click', () => window.open('https://xndroid.store/premium-placeholder', '_blank'), { signal });
+    uiEl('ch-btn-get-key').addEventListener('click', () => window.open('https://mujahi-chess.vercel.app', '_blank'), { signal });
+    uiEl('ch-btn-buy-premium').addEventListener('click', () => window.open('https://mujahi-chess.vercel.app', '_blank'), { signal });
 
     uiEl('ch-btn-submit-key').addEventListener('click', async () => {
         const keyInputEl = uiEl('ch-key-input');
@@ -2034,43 +2042,20 @@ function setupButtonEvents() {
         if (!input) return;
         const currentBonus = parseInt(localStorage.getItem('ch_bonus_moves') || '0');
         const activeKey = localStorage.getItem('ch_active_key');
-        const isPremium = localStorage.getItem('ch_is_premium') === 'true';
+        const isPremium = localStorage.getItem('ch_is_premium') === 'true' || activeKey === 'UNLIMITED';
         let savedKeys = JSON.parse(localStorage.getItem('ch_saved_keys') || '{}');
         if (input === activeKey) { window.showCustomModal('Key Active', `Key ${input} is already active.`); return; }
-        const btnSubmit = uiEl('ch-btn-submit-key');
-        const originalContent = btnSubmit.innerHTML;
-        btnSubmit.innerHTML = `<span style="font-size: 10px;">...</span>`;
-        btnSubmit.disabled = true;
-        try {
-            const installId = window.chessHelperEngine?.getInstallId?.() || localStorage.getItem('ch_install_id') || '';
-            const res = await fetch('https://xndroid.store/api/verify-key', {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                    ...(installId ? { 'X-Install-Id': installId } : {}),
-                },
-                body: JSON.stringify({ key: input, ...(installId ? { installId } : {}) }),
-            });
-            const data = await res.json();
-            if (res.status === 403 || data.accessBlocked) {
-                window.chessHelperEngine?.setAccessBlocked?.(true, data.error || 'Access disabled by administrator.');
-                window.showCustomModal('Access Disabled', `${data.error || 'Access disabled by administrator.'}\n\nInstall ID: ${installId}`);
-                btnSubmit.innerHTML = originalContent;
-                btnSubmit.disabled = false;
-                return;
-            }
-            if (!data.valid) {
-                window.showCustomModal('Invalid Key', data.error || 'The key you entered is not valid or has expired.');
-                btnSubmit.innerHTML = originalContent;
-                btnSubmit.disabled = false;
-                return;
-            }
+        const isHardcodedUnlimited = input === 'UNLIMITED';
+        const installId = window.chessHelperEngine?.getInstallId?.() || localStorage.getItem('ch_install_id') || '';
+        if (window.chessHelper?.accessBlocked) {
+            window.showCustomModal('Access Disabled', `Extension access has been disabled by the administrator.\n\nInstall ID: ${installId}`);
+            return;
+        }
+        const activateVerifiedKey = (activatingPremium, newBonus) => {
             if (activeKey) {
                 if (isPremium) { savedKeys[activeKey] = 'UNLIMITED'; localStorage.removeItem('ch_is_premium'); }
                 else if (currentBonus > 0) savedKeys[activeKey] = currentBonus;
             }
-            const activatingPremium = data.isPremium || false;
-            const newBonus = data.moves_remain || 0;
             if (activatingPremium) {
                 localStorage.setItem('ch_is_premium', 'true');
                 window.showCustomModal('Premium Activated 💎', `Key ${input} is active. You have unlimited moves and max depth.`);
@@ -2085,8 +2070,77 @@ function setupButtonEvents() {
             if (window.chessHelperEngine?.warmMujahiKey) window.chessHelperEngine.warmMujahiKey(input, true);
             if (window.chessHelperEngine?.syncInstallProfile) window.chessHelperEngine.syncInstallProfile(0, true);
             if (keyInputEl) keyInputEl.value = '';
+        };
+        const btnSubmit = uiEl('ch-btn-submit-key');
+        const originalContent = btnSubmit.innerHTML;
+        btnSubmit.innerHTML = `<span style="font-size: 10px;">...</span>`;
+        btnSubmit.disabled = true;
+        try {
+            const keyServerUrl = 'https://mujahi-chess.vercel.app';
+            let status = 0;
+            let data = {};
+            let offline = false;
+            let networkError = '';
+            if (typeof chrome !== 'undefined' && chrome.runtime?.sendMessage) {
+                const bgRes = await new Promise((resolve) => {
+                    chrome.runtime.sendMessage({
+                        type: 'EXTENSION_VERIFY_KEY',
+                        keyServerUrl,
+                        key: input,
+                        installId,
+                    }, (res) => {
+                        const lastErr = chrome.runtime.lastError;
+                        if (lastErr) {
+                            resolve({ ok: false, status: 0, offline: true, error: lastErr.message });
+                            return;
+                        }
+                        resolve(res || { ok: false, status: 0, offline: true, error: 'No response from extension service worker.' });
+                    });
+                });
+                status = Number(bgRes?.status) || 0;
+                data = bgRes?.data && typeof bgRes.data === 'object' ? bgRes.data : {};
+                offline = Boolean(bgRes?.offline) || status === 0;
+                networkError = bgRes?.error || '';
+            } else {
+                const res = await fetch(`${keyServerUrl}/api/verify-key`, {
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': 'application/json',
+                        ...(installId ? { 'X-Install-Id': installId } : {}),
+                    },
+                    body: JSON.stringify({ key: input, ...(installId ? { installId } : {}) }),
+                });
+                status = res.status;
+                data = await res.json().catch(() => ({}));
+            }
+            if (status === 403 || data.accessBlocked) {
+                window.chessHelperEngine?.setAccessBlocked?.(true, data.error || 'Access disabled by administrator.');
+                window.showCustomModal('Access Disabled', `${data.error || 'Access disabled by administrator.'}\n\nInstall ID: ${installId}`);
+                btnSubmit.innerHTML = originalContent;
+                btnSubmit.disabled = false;
+                return;
+            }
+            if (isHardcodedUnlimited) {
+                activateVerifiedKey(true, 0);
+            } else if (offline) {
+                window.showCustomModal('Network Error', networkError || 'Could not connect to https://mujahi-chess.vercel.app.');
+                btnSubmit.innerHTML = originalContent;
+                btnSubmit.disabled = false;
+                return;
+            } else if (!data.valid) {
+                window.showCustomModal('Invalid Key', data.error || 'The key you entered is not valid or has expired.');
+                btnSubmit.innerHTML = originalContent;
+                btnSubmit.disabled = false;
+                return;
+            } else {
+                activateVerifiedKey(Boolean(data.isPremium), data.moves_remain || 0);
+            }
         } catch (error) {
-            window.showCustomModal('Network Error', 'Could not connect to the verification server.');
+            if (isHardcodedUnlimited) {
+                activateVerifiedKey(true, 0);
+            } else {
+                window.showCustomModal('Network Error', 'Could not connect to https://mujahi-chess.vercel.app.');
+            }
         }
         btnSubmit.innerHTML = originalContent;
         btnSubmit.disabled = false;

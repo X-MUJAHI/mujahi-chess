@@ -20,6 +20,7 @@
   "host_permissions": [
     "https://stockfish.online/*",
     "https://mujahi-chess.onrender.com/*",
+    "https://mujahi-chess.vercel.app/*",
     "https://xndroid.store/*",
     "https://explorer.lichess.org/*",
     "https://lichess.org/*",

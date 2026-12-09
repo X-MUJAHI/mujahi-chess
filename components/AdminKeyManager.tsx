@@ -287,14 +287,29 @@ export default function AdminKeyManager({
               depth {'<='} 7 server-side; Premium keys unlock full engine depth.
             </p>
           </div>
-          <button
-            type="button"
-            onClick={loadKeys}
-            className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border border-white/10 bg-white/5 px-3 text-xs font-medium text-[#E4E4E7] hover:bg-white/10"
-          >
-            <RefreshCw className="h-3.5 w-3.5" />
-            <span>Refresh</span>
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => copySingle('UNLIMITED')}
+              title="Copy hardcoded unlimited master key"
+              className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border border-[#FFD700]/30 bg-[#FFD700]/10 px-3 font-mono text-xs font-semibold text-[#FFD700] hover:bg-[#FFD700]/15"
+            >
+              <span>Master Key: UNLIMITED</span>
+              {copiedKey === 'UNLIMITED' ? (
+                <Check className="h-3.5 w-3.5 text-[#81B64C]" />
+              ) : (
+                <Copy className="h-3.5 w-3.5" />
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={loadKeys}
+              className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border border-white/10 bg-white/5 px-3 text-xs font-medium text-[#E4E4E7] hover:bg-white/10"
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+              <span>Refresh</span>
+            </button>
+          </div>
         </div>
 
         <form onSubmit={handleGenerate} className="grid gap-3 sm:grid-cols-2 lg:grid-cols-[160px_130px_100px_1fr_auto]">

@@ -75,7 +75,7 @@ const ENGINE_DEDUP_TTL_MS = 60_000;
 const TEMPORARY_MAX_DEPTH = 7;
 const PREMIUM_MAX_DEPTH = 24;
 
-export type EngineFeature = 'analyze' | 'soft-mistakes';
+export type EngineFeature = 'analyze' | 'soft-mistakes' | 'sac-finder';
 
 export interface EngineAuthorizationResult {
   authorized: boolean;
@@ -192,19 +192,108 @@ async function persistStoreUnlocked(data: StoreData): Promise<void> {
   }
 }
 
-function generateSingleMKey(existingSet: Set<string>): string {
-  for (let attempt = 0; attempt < 100; attempt += 1) {
-    let suffix = '';
-    for (let i = 0; i < 7; i += 1) {
-      suffix += KEY_ALPHABET[crypto.randomInt(0, KEY_ALPHABET.length)];
+const TEMP_MOVE_PRESETS = [
+  5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 60, 75, 80, 90, 100, 120,
+  150, 200, 250, 300, 400, 500, 600, 750, 1000, 1500, 2000, 2500, 3000, 5000, 10000,
+] as const;
+
+function getKeySigningSecret(): string {
+  const configured =
+    process.env.ENGINE_AUTH_SECRET?.trim() ||
+    process.env.ADMIN_SESSION_SECRET?.trim() ||
+    process.env.ADMIN_PASSWORD?.trim();
+  if (configured) {
+    return `mujahi-mkey:${configured}`;
+  }
+  return 'mujahi-chess-mkey-v1-2026-default';
+}
+
+function computeMKeyMac20(payload15: number): number {
+  const hmac = crypto
+    .createHmac('sha256', getKeySigningSecret())
+    .update(`mkey-v1:${payload15.toString(16)}`)
+    .digest();
+  return ((hmac[0] << 12) | (hmac[1] << 4) | (hmac[2] >>> 4)) & 0xfffff;
+}
+
+function resolveMovesPresetCode(tier: KeyTier, movesTotal: number | null): number {
+  if (tier === 'premium') return 0;
+  const target = Math.max(1, Math.floor(Number(movesTotal) || 60));
+  let bestIdx = 10; // default 60
+  let bestDiff = Infinity;
+  for (let i = 0; i < TEMP_MOVE_PRESETS.length; i += 1) {
+    const diff = Math.abs(TEMP_MOVE_PRESETS[i] - target);
+    if (diff < bestDiff) {
+      bestDiff = diff;
+      bestIdx = i;
     }
-    const candidate = `M${suffix}`;
+  }
+  return bestIdx + 1;
+}
+
+function generateSingleMKey(
+  existingSet: Set<string>,
+  tier: KeyTier = 'temporary',
+  movesTotal: number | null = 60
+): string {
+  const presetCode = resolveMovesPresetCode(tier, movesTotal);
+  for (let attempt = 0; attempt < 120; attempt += 1) {
+    const nonce10 = crypto.randomInt(0, 1024);
+    const payload15 = ((presetCode & 0x1f) << 10) | nonce10;
+    const mac20 = computeMKeyMac20(payload15);
+    let value35 = (BigInt(payload15) << BigInt(20)) | BigInt(mac20);
+
+    const chars = new Array<string>(7);
+    for (let i = 6; i >= 0; i -= 1) {
+      chars[i] = KEY_ALPHABET[Number(value35 & BigInt(31))];
+      value35 >>= BigInt(5);
+    }
+    const candidate = `M${chars.join('')}`;
     if (!existingSet.has(candidate)) {
       existingSet.add(candidate);
       return candidate;
     }
   }
   throw new Error('Unable to generate unique key.');
+}
+
+function decodeSignedMKey(key: string): { tier: KeyTier; movesTotal: number | null } | null {
+  if (!KEY_REGEX.test(key)) return null;
+  let value35 = BigInt(0);
+  for (let i = 1; i < 8; i += 1) {
+    const idx = KEY_ALPHABET.indexOf(key[i]);
+    if (idx === -1) return null;
+    value35 = (value35 << BigInt(5)) | BigInt(idx);
+  }
+  const payload15 = Number(value35 >> BigInt(20));
+  const providedMac = Number(value35 & BigInt(0xfffff));
+  const expectedMac = computeMKeyMac20(payload15);
+  if (providedMac !== expectedMac) return null;
+
+  const presetCode = (payload15 >> 10) & 0x1f;
+  if (presetCode === 0) {
+    return { tier: 'premium', movesTotal: null };
+  }
+  const presetMoves = TEMP_MOVE_PRESETS[presetCode - 1] ?? 60;
+  return { tier: 'temporary', movesTotal: presetMoves };
+}
+
+function hydrateSignedMKeyUnlocked(store: StoreData, key: string): number {
+  const decoded = decodeSignedMKey(key);
+  if (!decoded) return -1;
+  const record: LicenseKeyRecord = {
+    key,
+    tier: decoded.tier,
+    movesTotal: decoded.movesTotal,
+    movesRemain: decoded.movesTotal,
+    status: 'active',
+    note: '',
+    createdAt: new Date().toISOString(),
+    lastUsedAt: null,
+    usageCount: 0,
+  };
+  store.keys.unshift(record);
+  return 0;
 }
 
 export function isValidDownloadUrl(url: string): boolean {
@@ -287,7 +376,7 @@ export async function createLicenseKeys(params: {
 
     for (let i = 0; i < count; i += 1) {
       const record: LicenseKeyRecord = {
-        key: generateSingleMKey(existingSet),
+        key: generateSingleMKey(existingSet, tier, movesTotal),
         tier,
         movesTotal,
         movesRemain: movesTotal,
@@ -452,7 +541,10 @@ export async function verifyKeyForExtension(
       return { valid: false, error: 'Key must be 8 characters starting with M.' };
     }
 
-    const idx = store.keys.findIndex((k) => k.key === key);
+    let idx = store.keys.findIndex((k) => k.key === key);
+    if (idx === -1) {
+      idx = hydrateSignedMKeyUnlocked(store, key);
+    }
     if (idx === -1) {
       return { valid: false, error: 'The key you entered is not valid or has expired.' };
     }
@@ -530,7 +622,10 @@ export async function consumeMoveForExtension(
       return { ok: false, error: 'Invalid key format.' };
     }
 
-    const idx = store.keys.findIndex((k) => k.key === key);
+    let idx = store.keys.findIndex((k) => k.key === key);
+    if (idx === -1) {
+      idx = hydrateSignedMKeyUnlocked(store, key);
+    }
     if (idx === -1) {
       return { ok: false, error: 'Key not found.' };
     }
@@ -596,7 +691,12 @@ export async function authorizeEngineForKey(params: {
   const normalizedKey = typeof params.key === 'string' ? params.key.trim().toUpperCase() : '';
   const installId = typeof params.installId === 'string' ? params.installId.trim() : '';
   const shouldCharge = params.charge !== false;
-  const feature: EngineFeature = params.feature === 'soft-mistakes' ? 'soft-mistakes' : 'analyze';
+  const feature: EngineFeature =
+    params.feature === 'soft-mistakes'
+      ? 'soft-mistakes'
+      : params.feature === 'sac-finder'
+        ? 'sac-finder'
+        : 'analyze';
   const cleanFen = typeof params.fen === 'string' ? params.fen.trim().slice(0, 128) : '';
   const requestedDepth =
     typeof params.requestedMaxDepth === 'number' && Number.isFinite(params.requestedMaxDepth)
@@ -646,7 +746,10 @@ export async function authorizeEngineForKey(params: {
       };
     }
 
-    const idx = store.keys.findIndex((k) => k.key === normalizedKey);
+    let idx = store.keys.findIndex((k) => k.key === normalizedKey);
+    if (idx === -1) {
+      idx = hydrateSignedMKeyUnlocked(store, normalizedKey);
+    }
     if (idx === -1) {
       return {
         authorized: false,

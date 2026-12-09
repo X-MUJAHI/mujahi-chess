@@ -40,6 +40,7 @@ function waitForAutoPlayDelay(ms, signal) {
 }
 function log(msg) { console.log(`[ChessEngine] ${msg}`); }
 
+const KEY_SERVER_URL = 'https://mujahi-chess.vercel.app';
 const PROFILE_SYNC_MIN_INTERVAL_MS = 60_000;
 let lastProfileSyncAt = 0;
 let pendingProfileMoveDelta = 0;
@@ -125,7 +126,7 @@ function syncInstallProfile(moveDelta = 0, force = false) {
         try {
             chrome.runtime.sendMessage({
                 type: 'EXTENSION_PROFILE_SYNC',
-                keyServerUrl: 'https://xndroid.store',
+                keyServerUrl: KEY_SERVER_URL,
                 installId,
                 activeKey: getActiveLicenseKey(),
                 engineProvider: getEngineProvider(),
@@ -179,6 +180,7 @@ const LOCAL_ENGINE_CHANNEL = 'chess-helper-local-stockfish-v1';
 const LOCAL_ENGINE_HOST_PATH = 'engine/host.html';
 const LOCAL_ENGINE_WORKER_PATH = 'engine/stockfish-19-lite-single.js';
 let localEngineFrame = null;
+let localEngineFrameOrigin = '';
 let localEnginePort = null;
 let localEngineHostPromise = null;
 let localEngineHostResolve = null;
@@ -248,10 +250,20 @@ function getActiveLicenseKey() {
         return '';
     }
 }
+function hasPremiumAccess() {
+    try {
+        if (localStorage.getItem('ch_is_premium') === 'true') return true;
+        if (getActiveLicenseKey() === 'UNLIMITED') {
+            localStorage.setItem('ch_is_premium', 'true');
+            return true;
+        }
+    } catch (_) {}
+    return false;
+}
 function syncQuotaFromMujahi(quota) {
     if (!quota || typeof quota !== 'object') return;
     try {
-        if (quota.isPremium || quota.unlimited) {
+        if (quota.isPremium || quota.unlimited || getActiveLicenseKey() === 'UNLIMITED') {
             localStorage.setItem('ch_is_premium', 'true');
         } else {
             localStorage.setItem('ch_is_premium', 'false');
@@ -308,7 +320,7 @@ function handleMujahiError(error) {
     const isCors = code === 'CORS_FORBIDDEN' || (status === 403 && !isAuthError);
     const isTerminalClient = isCors || isAuthError || status === 400 || status === 401 || status === 404 || code === 'INVALID_DEPTH';
 
-    if (code === 'INVALID_KEY' || code === 'MOVES_EXHAUSTED') {
+    if ((code === 'INVALID_KEY' || code === 'MOVES_EXHAUSTED') && getActiveLicenseKey() !== 'UNLIMITED') {
         try {
             localStorage.removeItem('ch_active_key');
             localStorage.setItem('ch_is_premium', 'false');
@@ -350,8 +362,20 @@ function handleMujahiError(error) {
     return isTerminalClient ? false : null;
 }
 function getLocalEngineOrigin() {
+    if (localEngineFrameOrigin) return localEngineFrameOrigin;
     if (typeof chrome === 'undefined' || !chrome.runtime?.getURL) throw new Error('Chrome extension runtime is unavailable.');
     return new URL(chrome.runtime.getURL('/')).origin;
+}
+function getAllowedLocalEngineOrigins() {
+    const origins = new Set();
+    if (typeof chrome !== 'undefined') {
+        if (chrome.runtime?.id) origins.add(`chrome-extension://${chrome.runtime.id}`);
+        if (chrome.runtime?.getURL) {
+            try { origins.add(new URL(chrome.runtime.getURL('/')).origin); } catch (_) {}
+            try { origins.add(new URL(chrome.runtime.getURL(LOCAL_ENGINE_HOST_PATH)).origin); } catch (_) {}
+        }
+    }
+    return origins;
 }
 function localEnginePost(message) {
     const payload = { channel: LOCAL_ENGINE_CHANNEL, ...message };
@@ -419,6 +443,7 @@ function startIframeLocalEngineHost() {
         localEngineFrame.remove();
         localEngineFrame = null;
     }
+    localEngineFrameOrigin = '';
     const frame = document.createElement('iframe');
     frame.setAttribute('aria-hidden', 'true');
     frame.tabIndex = -1;
@@ -460,9 +485,9 @@ function processLocalEngineHostPayload(data) {
 }
 function handleLocalEngineHostMessage(event) {
     if (!localEngineFrame || event.source !== localEngineFrame.contentWindow) return;
-    let extensionOrigin;
-    try { extensionOrigin = getLocalEngineOrigin(); } catch (_) { return; }
-    if (event.origin !== extensionOrigin) return;
+    const allowedOrigins = getAllowedLocalEngineOrigins();
+    if (!allowedOrigins.has(event.origin)) return;
+    localEngineFrameOrigin = event.origin;
     processLocalEngineHostPayload(event.data);
 }
 window.addEventListener('message', handleLocalEngineHostMessage);
@@ -850,11 +875,11 @@ function clearFenCache() {
 
 // --- FREEMIUM ---
 function updateMoveUI() {
-    const isPremium = localStorage.getItem('ch_is_premium') === 'true';
+    const isPremium = hasPremiumAccess();
     const uiGet = id => window.chessHelperUi?.getEl?.(id) || null;
     const textEl = uiGet('ch-move-counter-text');
     const keyDisplay = uiGet('ch-active-key-display');
-    let activeKey = localStorage.getItem('ch_active_key');
+    let activeKey = getActiveLicenseKey() || localStorage.getItem('ch_active_key');
     if (!textEl) return;
     if (isPremium) {
         textEl.innerText = "Moves: Unlimited 💎";
@@ -911,7 +936,7 @@ function updateMoveUI() {
 
 function checkFreemiumLimit() {
     if (isAccessBlocked()) return false;
-    const isPremium = localStorage.getItem('ch_is_premium') === 'true';
+    const isPremium = hasPremiumAccess();
     if (isPremium) return true;
     const count = parseInt(localStorage.getItem('ch_move_count') || '0');
     let bonus = parseInt(localStorage.getItem('ch_bonus_moves') || '0');
@@ -933,24 +958,43 @@ function checkFreemiumLimit() {
 
 async function recordMoveUsage() {
     if (isAccessBlocked()) return;
-    const isPremium = localStorage.getItem('ch_is_premium') === 'true';
-    const activeKey = localStorage.getItem('ch_active_key');
+    const isPremium = hasPremiumAccess();
+    const activeKey = getActiveLicenseKey() || localStorage.getItem('ch_active_key');
     const count = parseInt(localStorage.getItem('ch_move_count') || '0');
     const installId = getInstallId();
     // When using MUJAHI Cloud Stockfish, Render atomically verifies & deducts moves server-side
     // via /api/internal/authorize-engine and syncs remaining quota back via analysis.quota.
     if (!isPremium && activeKey && getEngineProvider() !== 'mujahi') {
         try {
-            const res = await fetch('https://xndroid.store/api/consume-move', {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                    'X-Install-Id': installId
-                },
-                body: JSON.stringify({ key: activeKey, installId })
-            });
-            const data = await res.json().catch(() => null);
-            if (res.status === 403 || data?.accessBlocked) {
+            let status = 0;
+            let data = null;
+            if (typeof chrome !== 'undefined' && chrome.runtime?.sendMessage) {
+                const bgRes = await new Promise((resolve) => {
+                    chrome.runtime.sendMessage({
+                        type: 'EXTENSION_CONSUME_MOVE',
+                        keyServerUrl: KEY_SERVER_URL,
+                        key: activeKey,
+                        installId
+                    }, (res) => {
+                        void chrome.runtime.lastError;
+                        resolve(res || null);
+                    });
+                });
+                status = Number(bgRes?.status) || 0;
+                data = bgRes?.data || null;
+            } else {
+                const res = await fetch(`${KEY_SERVER_URL}/api/consume-move`, {
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': 'application/json',
+                        'X-Install-Id': installId
+                    },
+                    body: JSON.stringify({ key: activeKey, installId })
+                });
+                status = res.status;
+                data = await res.json().catch(() => null);
+            }
+            if (status === 403 || data?.accessBlocked) {
                 setAccessBlocked(true, data?.error || 'Access disabled by administrator.');
                 return;
             }
@@ -3509,10 +3553,10 @@ function checkForGameEnd() {
     if (gameOverModal && !checkmateShown) {
         checkmateShown = true;
         clearFenCache();
-        const isPremium = localStorage.getItem('ch_is_premium') === 'true';
+        const isPremium = hasPremiumAccess();
         if (!isPremium && window.showCustomModal) {
             window.showCustomModal("Game Over! 🎯", "Great match! Did you know Premium users get Human Style AI and unlimited moves? Dominate the board.", "View Premium", () => {
-                window.open('https://xndroid.store', '_blank');
+                window.open(KEY_SERVER_URL, '_blank');
             });
         }
     }
@@ -3759,6 +3803,7 @@ function onVisibilityChange() {
 }
 document.addEventListener('visibilitychange', onVisibilityChange);
 getInstallId();
+hasPremiumAccess();
 syncInstallProfile(0, true);
 setInterval(() => { syncInstallProfile(0, false); }, 5 * 60 * 1000);
 attachBoardObserver();

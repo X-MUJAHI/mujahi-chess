@@ -8,6 +8,7 @@
 'use strict';
 
 const DEFAULT_MUJAHI_API_URL = 'https://mujahi-chess.onrender.com';
+const DEFAULT_KEY_SERVER_URL = 'https://mujahi-chess.vercel.app';
 
 let workerSessionId = null;
 function getSessionId() {
@@ -230,9 +231,15 @@ async function hasExistingOffscreenHost() {
   if (typeof chrome === 'undefined') return false;
   if (chrome.runtime?.getContexts) {
     try {
+      const staticHostUrl = chrome.runtime?.id
+        ? `chrome-extension://${chrome.runtime.id}/engine/host.html`
+        : '';
+      const documentUrls = Array.from(
+        new Set([staticHostUrl, chrome.runtime.getURL('engine/host.html')].filter(Boolean))
+      );
       const contexts = await chrome.runtime.getContexts({
         contextTypes: ['OFFSCREEN_DOCUMENT'],
-        documentUrls: [chrome.runtime.getURL('engine/host.html')],
+        documentUrls,
       });
       if (Array.isArray(contexts) && contexts.length > 0) return true;
     } catch (_) {}
@@ -695,8 +702,80 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     return true;
   }
 
+  if (msg.type === 'EXTENSION_VERIFY_KEY') {
+    const verifyUrl = `${String(msg.keyServerUrl || DEFAULT_KEY_SERVER_URL).replace(/\/+$/, '')}/api/verify-key`;
+    const installId = typeof msg.installId === 'string' ? msg.installId.trim() : '';
+    const key = typeof msg.key === 'string' ? msg.key.trim().toUpperCase() : '';
+    const headers = {
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+    };
+    if (installId) headers['X-Install-Id'] = installId;
+    fetch(verifyUrl, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        key,
+        ...(installId ? { installId } : {}),
+      }),
+    })
+      .then(async (res) => {
+        const data = await res.json().catch(() => null);
+        sendResponse({
+          ok: res.ok,
+          status: res.status,
+          data,
+        });
+      })
+      .catch((err) => {
+        sendResponse({
+          ok: false,
+          status: 0,
+          offline: true,
+          error: err?.message || 'Could not connect to the verification server.',
+        });
+      });
+    return true;
+  }
+
+  if (msg.type === 'EXTENSION_CONSUME_MOVE') {
+    const consumeUrl = `${String(msg.keyServerUrl || DEFAULT_KEY_SERVER_URL).replace(/\/+$/, '')}/api/consume-move`;
+    const installId = typeof msg.installId === 'string' ? msg.installId.trim() : '';
+    const key = typeof msg.key === 'string' ? msg.key.trim().toUpperCase() : '';
+    const headers = {
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+    };
+    if (installId) headers['X-Install-Id'] = installId;
+    fetch(consumeUrl, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        key,
+        ...(installId ? { installId } : {}),
+      }),
+    })
+      .then(async (res) => {
+        const data = await res.json().catch(() => null);
+        sendResponse({
+          ok: res.ok,
+          status: res.status,
+          data,
+        });
+      })
+      .catch((err) => {
+        sendResponse({
+          ok: false,
+          status: 0,
+          offline: true,
+          error: err?.message || 'Move sync request failed.',
+        });
+      });
+    return true;
+  }
+
   if (msg.type === 'EXTENSION_PROFILE_SYNC') {
-    const profileUrl = `${String(msg.keyServerUrl || 'https://xndroid.store').replace(/\/+$/, '')}/api/extension/profile`;
+    const profileUrl = `${String(msg.keyServerUrl || DEFAULT_KEY_SERVER_URL).replace(/\/+$/, '')}/api/extension/profile`;
     const installId = typeof msg.installId === 'string' ? msg.installId.trim() : '';
     if (!installId) {
       sendResponse({ ok: false, allowed: true, error: 'Missing installId' });

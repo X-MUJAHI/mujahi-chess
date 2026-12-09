@@ -329,7 +329,9 @@ function createLicenseMiddleware(config) {
       const fen =
         feature === 'soft-mistakes'
           ? req.validatedSoftMistakes?.fen || ''
-          : req.validatedAnalysis?.fen || '';
+          : feature === 'sac-finder'
+            ? req.validatedSacrifices?.fen || ''
+            : req.validatedAnalysis?.fen || '';
 
       const requestedDepths = req.validatedAnalysis?.requestedDepths;
       const requestedMaxDepth =
