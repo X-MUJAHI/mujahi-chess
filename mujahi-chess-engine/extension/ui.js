@@ -20,11 +20,12 @@ function readIntRange(key, fallback, min, max) {
     const parsed = Number.parseInt(localStorage.getItem(key) || '', 10);
     return Number.isFinite(parsed) ? Math.max(min, Math.min(max, parsed)) : fallback;
 }
-const _savedSoftMistakesMinCp = readIntRange('ch_soft_mistakes_min_cp', 25, 10, 300);
+const _savedSoftMistakesMinCp = readIntRange('ch_soft_mistakes_min_cp', 25, 0, 300);
 const _savedSoftMistakesMaxCp = Math.max(_savedSoftMistakesMinCp, readIntRange('ch_soft_mistakes_max_cp', 85, 20, 400));
 const _savedSoftMistakesCount = readIntRange('ch_soft_mistakes_count', 3, 1, 4);
 const _savedSacFinderModeRaw = localStorage.getItem('ch_sac_finder_mode') || 'balanced';
 const _savedSacFinderMode = ['strict', 'balanced', 'pure'].includes(_savedSacFinderModeRaw) ? _savedSacFinderModeRaw : 'balanced';
+const _savedSacFinderTrapCheck = localStorage.getItem('ch_sac_finder_trap_check') === 'true';
 function normalizeEngineProvider(provider) {
     if (provider === 'wasm') return 'wasm';
     if (provider === 'mujahi') return 'mujahi';
@@ -97,7 +98,8 @@ window.chessHelper = {
         maxResults: _savedSoftMistakesCount
     },
     sacFinder: {
-        mode: _savedSacFinderMode
+        mode: _savedSacFinderMode,
+        trapCheck: _savedSacFinderTrapCheck
     },
     arrows: {
         d15: { depth: _savedD15, show: _savedShowD15, color: '#4ade80' },
@@ -1332,7 +1334,7 @@ function initUI() {
                     <div class="ch-autoplay-delay-fields" style="margin-top:0; margin-bottom:6px;">
                         <label class="ch-autoplay-delay-field" for="ch-soft-mistakes-min-drop">
                             <span>Min eval drop</span>
-                            <span class="ch-autoplay-delay-input-wrap"><input type="number" id="ch-soft-mistakes-min-drop" min="0.10" max="3.00" step="0.05" value="${(_savedSoftMistakesMinCp / 100).toFixed(2)}"><small>pwns</small></span>
+                            <span class="ch-autoplay-delay-input-wrap"><input type="number" id="ch-soft-mistakes-min-drop" min="0.00" max="3.00" step="0.05" value="${(_savedSoftMistakesMinCp / 100).toFixed(2)}"><small>pwns</small></span>
                         </label>
                         <label class="ch-autoplay-delay-field" for="ch-soft-mistakes-max-drop">
                             <span>Max eval drop</span>
@@ -1358,6 +1360,10 @@ function initUI() {
                             <option value="balanced" ${_savedSacFinderMode === 'balanced' ? 'selected' : ''}>Balanced (eval &gt; 0, drop &le; 0.35)</option>
                             <option value="pure" ${_savedSacFinderMode === 'pure' ? 'selected' : ''}>Pure &gt; 0 (any trade-off &gt; +0.00)</option>
                         </select>
+                    </label>
+                    <label class="ch-autoplay-randomizer-toggle" for="ch-sac-finder-trap-check" style="margin-top:6px;">
+                        <input type="checkbox" id="ch-sac-finder-trap-check" ${_savedSacFinderTrapCheck ? 'checked' : ''}>
+                        <span><strong>1-step trap check</strong><small>Checks if opponent taking the hung piece is a mistake &amp; sorts traps first</small></span>
                     </label>
                 </div>
                 <p class="ch-autoplay-delay-note" id="ch-sac-finder-settings-note">Finds pawn-to-queen direct or indirect hangs keeping eval &gt; 0 (Depth 12 scan).</p>
@@ -1893,10 +1899,10 @@ function setupButtonEvents() {
         const maxPawns = Number.parseFloat(softMistakesMaxInput.value);
         const minDropCp = Math.round(minPawns * 100);
         const maxDropCp = Math.round(maxPawns * 100);
-        if (!Number.isFinite(minPawns) || !Number.isFinite(maxPawns) || minDropCp < 10 || minDropCp > 300 || maxDropCp < 20 || maxDropCp > 400 || minDropCp > maxDropCp) {
+        if (!Number.isFinite(minPawns) || !Number.isFinite(maxPawns) || minDropCp < 0 || minDropCp > 300 || maxDropCp < 20 || maxDropCp > 400 || minDropCp > maxDropCp) {
             softMistakesSettingsNote.textContent = minDropCp > maxDropCp
                 ? 'Min drop must be <= Max drop.'
-                : 'Enter drops from 0.10 to 3.00 (min) and 0.20 to 4.00 (max) pawns.';
+                : 'Enter drops from 0.00 to 3.00 (min) and 0.20 to 4.00 (max) pawns.';
             softMistakesSettingsNote.classList.add('is-error');
             return false;
         }
@@ -1917,11 +1923,15 @@ function setupButtonEvents() {
 
     const sacFinderSettingsOptions = uiEl('ch-sac-finder-settings-options');
     const sacFinderModeSelect = uiEl('ch-sac-finder-mode');
+    const sacFinderTrapCheckInput = uiEl('ch-sac-finder-trap-check');
     const sacFinderSettingsNote = uiEl('ch-sac-finder-settings-note');
-    const sacModeDescription = (mode) => {
-        if (mode === 'strict') return 'Strict: keeps eval > 0.00 with max 0.15 pawn drop from best move.';
-        if (mode === 'pure') return 'Pure > 0: shows any pawn-to-queen sac/bait where trade-off stays > +0.00.';
-        return 'Balanced: keeps eval > 0.00 (up to 0.35 drop) and prioritizes piece-regain trade-offs.';
+    const sacModeDescription = (mode, trapCheck) => {
+        const base = mode === 'strict'
+            ? 'Strict: eval > 0.00, max 0.15 pawn drop.'
+            : mode === 'pure'
+                ? 'Pure > 0: any pawn-to-queen sac/bait keeping eval > +0.00.'
+                : 'Balanced: eval > 0.00 (up to 0.35 drop), prioritizes piece-regain.';
+        return trapCheck ? `${base} + 1-step trap check ON (traps sorted first).` : base;
     };
     const syncSacFinderSettingsAvailability = () => {
         if (sacFinderSettingsOptions) {
@@ -1929,20 +1939,25 @@ function setupButtonEvents() {
         }
         if (sacFinderSettingsNote) {
             const curMode = window.chessHelper.sacFinder?.mode || 'balanced';
-            sacFinderSettingsNote.textContent = sacModeDescription(curMode);
+            const curTrap = Boolean(window.chessHelper.sacFinder?.trapCheck);
+            sacFinderSettingsNote.textContent = sacModeDescription(curMode, curTrap);
         }
     };
     syncSacFinderSettingsAvailability();
-    if (sacFinderModeSelect) {
-        sacFinderModeSelect.addEventListener('change', () => {
-            const mode = ['strict', 'balanced', 'pure'].includes(sacFinderModeSelect.value) ? sacFinderModeSelect.value : 'balanced';
-            sacFinderModeSelect.value = mode;
-            window.chessHelper.sacFinder = { mode };
-            localStorage.setItem('ch_sac_finder_mode', mode);
-            syncSacFinderSettingsAvailability();
-            if (window.chessHelperEngine?.refreshSacFinderCard) window.chessHelperEngine.refreshSacFinderCard();
-        }, { signal });
-    }
+    const saveSacFinderConfig = () => {
+        const mode = sacFinderModeSelect && ['strict', 'balanced', 'pure'].includes(sacFinderModeSelect.value)
+            ? sacFinderModeSelect.value
+            : 'balanced';
+        if (sacFinderModeSelect) sacFinderModeSelect.value = mode;
+        const trapCheck = Boolean(sacFinderTrapCheckInput?.checked);
+        window.chessHelper.sacFinder = { mode, trapCheck };
+        localStorage.setItem('ch_sac_finder_mode', mode);
+        localStorage.setItem('ch_sac_finder_trap_check', String(trapCheck));
+        syncSacFinderSettingsAvailability();
+        if (window.chessHelperEngine?.refreshSacFinderCard) window.chessHelperEngine.refreshSacFinderCard();
+    };
+    if (sacFinderModeSelect) sacFinderModeSelect.addEventListener('change', saveSacFinderConfig, { signal });
+    if (sacFinderTrapCheckInput) sacFinderTrapCheckInput.addEventListener('change', saveSacFinderConfig, { signal });
 
     superSettingsOverlay.querySelectorAll('[data-super-feature]').forEach(input => {
         input.addEventListener('change', (e) => {

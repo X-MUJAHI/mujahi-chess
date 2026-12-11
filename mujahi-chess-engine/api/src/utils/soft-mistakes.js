@@ -66,7 +66,7 @@ function selectStage1Shortlist({
     };
   }
 
-  const looseMin = Math.max(10, minDropCp - 20);
+  const looseMin = minDropCp <= 0 ? -5 : Math.max(0, minDropCp - 20);
   const looseMax = maxDropCp + 40;
   const targetMid = (minDropCp + maxDropCp) / 2;
 

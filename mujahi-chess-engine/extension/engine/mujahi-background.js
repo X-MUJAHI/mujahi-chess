@@ -101,7 +101,7 @@ async function analyzeSoftMistakes({ baseUrl, fen, minDropCp, maxDropCp, maxResu
   return payload;
 }
 
-async function analyzeSacFinder({ baseUrl, fen, mode, maxDropCp, minAdvantageCp, maxResults, timeoutMs, licenseKey, installId, signal }) {
+async function analyzeSacFinder({ baseUrl, fen, mode, maxDropCp, minAdvantageCp, maxResults, trapCheck, timeoutMs, licenseKey, installId, signal }) {
   const url = `${normalizeBaseUrl(baseUrl)}/v1/analyze/sacrifices`;
   const headers = {
     'Content-Type': 'application/json',
@@ -122,6 +122,7 @@ async function analyzeSacFinder({ baseUrl, fen, mode, maxDropCp, minAdvantageCp,
       ...(maxDropCp !== null && maxDropCp !== undefined ? { maxDropCp } : {}),
       minAdvantageCp,
       maxResults,
+      ...(typeof trapCheck === 'boolean' ? { trapCheck } : {}),
       ...(timeoutMs ? { timeoutMs } : {}),
     }),
     signal,
@@ -649,6 +650,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       maxDropCp: msg.maxDropCp,
       minAdvantageCp: msg.minAdvantageCp,
       maxResults: msg.maxResults,
+      trapCheck: msg.trapCheck,
       timeoutMs: msg.timeoutMs,
       licenseKey: msg.licenseKey,
       installId: msg.installId,

@@ -259,7 +259,7 @@ function createAnalyzeRouter(engineManager, requestQueue, config, licenseAuth = 
       res.on('close', onClose);
 
       try {
-        const { fen, sideToMove, mode, maxDropCp, minAdvantageCp, maxResults, timeoutMs } =
+        const { fen, sideToMove, mode, maxDropCp, minAdvantageCp, maxResults, trapCheck, timeoutMs } =
           req.validatedSacrifices;
         const maxAllowed = req.engineAuth?.maxAllowedDepth || config.engine.maxDepth;
         const stage2Depth = Math.min(12, config.engine.maxDepth, maxAllowed);
@@ -276,12 +276,13 @@ function createAnalyzeRouter(engineManager, requestQueue, config, licenseAuth = 
               maxDropCp,
               minAdvantageCp,
               maxResults,
+              trapCheck,
               stage1Depth,
               stage2Depth,
-              runMultiPv: ({ targetDepth, multiPv, searchMoves }) =>
+              runMultiPv: ({ fen: targetFen, sideToMove: targetSide, targetDepth, multiPv, searchMoves }) =>
                 em.analyzeMultiPv({
-                  fen,
-                  sideToMove,
+                  fen: targetFen || fen,
+                  sideToMove: targetSide || sideToMove,
                   targetDepth,
                   multiPv,
                   searchMoves,
@@ -305,6 +306,7 @@ function createAnalyzeRouter(engineManager, requestQueue, config, licenseAuth = 
           maxDropCp,
           minAdvantageCp,
           maxResults,
+          trapCheck,
           ...scan,
           ...(req.engineAuth ? { quota: req.engineAuth } : {}),
         });

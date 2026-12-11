@@ -134,3 +134,66 @@ test('runSacFinderScan uses depth 12 by default and allows >0 positions (e.g. +0
   assert.equal(scan.candidates[0].move, 'c4f7');
   assert.equal(scan.candidates[0].evalPawns, 0.08);
 });
+
+test('findBoardSacrificeCandidates detects overloaded-defender and soft-pin sacrifice baits', () => {
+  // Pin case: White Rd4 sits between Black Rd8 and White Qd1 (soft-pin against Queen!)
+  const pinFen = '3r2k1/5ppp/8/7b/3R4/5N2/7P/3Q2K1 w - - 0 1';
+  const pinRes = findBoardSacrificeCandidates(pinFen, { limit: 22 });
+  assert.equal(pinRes.sacMap.get('d1e2')?.sacKind, 'pin');
+
+  // Overload case: White Rb1 is the sole defender of BOTH Na1 (attacked by Black Ba7? no b2) and Rf1?
+  // Cleanest overload: White Re1 solely defends Bishop e5 (attacked by Re8) and Knight b1 (attacked by Rb8) -> moving King h1h2 leaves Re1 overloaded!
+  const overloadFen = '1r2r1k1/6pp/8/4B3/8/8/7P/1N2R2K w - - 0 1';
+  const overloadRes = findBoardSacrificeCandidates(overloadFen, { limit: 22 });
+  assert.equal(overloadRes.sacMap.get('h1g1')?.sacKind, 'overload');
+});
+
+test('runSacFinderScan with trapCheck evaluates 1-step-ahead opponent capture, keeps all valid sacs, and sorts trap mistakes to top', async () => {
+  const fen = 'r1bqk2r/pppp1ppp/2n2n2/2b1p3/2B1P3/5N2/PPPP1PPP/RNBQK2R w KQkq - 4 4';
+  const queriedFens = [];
+
+  const scan = await runSacFinderScan({
+    fen,
+    sideToMove: 'w',
+    mode: 'balanced',
+    trapCheck: true,
+    maxResults: 4,
+    runMultiPv: async ({ fen: queryFen, targetDepth, searchMoves }) => {
+      queriedFens.push(queryFen);
+      // Trap check query on post-capture FEN (active side is back to White)
+      if (queryFen !== fen) {
+        // After f3e5 -> c6e5 (no Knight on c6 and Knight on f3 gone), simulate huge +2.80 trap; after d2d4 -> e5d4, simulate +0.60
+        const isF3E5Trap = !queryFen.includes('2B1P3/5N2');
+        const whiteCp = isF3E5Trap ? 280 : 60;
+        return {
+          terminal: false,
+          bestmove: 'd1h5',
+          lines: [{ multipv: 1, bestmove: 'd1h5', depth: targetDepth, evaluation: { type: 'cp', value: whiteCp / 100, rawCp: whiteCp }, pv: ['d1h5'] }],
+        };
+      }
+      if (!searchMoves) {
+        return {
+          terminal: false,
+          bestmove: 'b1c3',
+          lines: [{ multipv: 1, bestmove: 'b1c3', depth: targetDepth, evaluation: { type: 'cp', value: 0.65, rawCp: 65 }, pv: ['b1c3'] }],
+        };
+      }
+      return {
+        terminal: false,
+        bestmove: 'b1c3',
+        lines: [
+          { multipv: 1, bestmove: 'b1c3', depth: targetDepth, evaluation: { type: 'cp', value: 0.65, rawCp: 65 }, pv: ['b1c3'] },
+          { multipv: 2, bestmove: 'd2d4', depth: targetDepth, evaluation: { type: 'cp', value: 0.55, rawCp: 55 }, pv: ['d2d4', 'c5b6'] }, // drop 10cp
+          { multipv: 3, bestmove: 'f3e5', depth: targetDepth, evaluation: { type: 'cp', value: 0.40, rawCp: 40 }, pv: ['f3e5', 'e8g8'] }, // drop 25cp, but if opp takes = huge trap!
+        ],
+      };
+    },
+  });
+
+  assert.equal(scan.trapCheck, true);
+  assert.ok(queriedFens.some((f) => f !== fen), 'Expected 1-step-ahead queries on post-capture FENs');
+  assert.equal(scan.candidates.length, 2, 'Expected all valid sacs preserved');
+  assert.equal(scan.candidates[0].move, 'f3e5', 'Expected trap mistake f3e5 sorted first above d2d4');
+  assert.equal(scan.candidates[0].trapMistake, true);
+  assert.equal(scan.candidates[0].trapPunishMove, 'd1h5');
+});

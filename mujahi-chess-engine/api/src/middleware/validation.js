@@ -221,8 +221,8 @@ function validateSoftMistakesBody(config) {
       const maxResults =
         body.maxResults === undefined ? 3 : Number(body.maxResults);
 
-      if (!Number.isInteger(minDropCp) || minDropCp < 10 || minDropCp > 300) {
-        throw new ValidationError('"minDropCp" must be an integer between 10 and 300.', 'INVALID_RANGE');
+      if (!Number.isInteger(minDropCp) || minDropCp < 0 || minDropCp > 300) {
+        throw new ValidationError('"minDropCp" must be an integer between 0 and 300.', 'INVALID_RANGE');
       }
       if (!Number.isInteger(maxDropCp) || maxDropCp < 20 || maxDropCp > 400 || maxDropCp < minDropCp) {
         throw new ValidationError(
@@ -257,6 +257,7 @@ const ALLOWED_SAC_FINDER_FIELDS = new Set([
   'maxDropCp',
   'minAdvantageCp',
   'maxResults',
+  'trapCheck',
   'timeoutMs',
 ]);
 
@@ -277,7 +278,7 @@ function validateSacrificesBody(config) {
       for (const key of Object.keys(body)) {
         if (!ALLOWED_SAC_FINDER_FIELDS.has(key)) {
           throw new ValidationError(
-            `Unsupported parameter "${key}". Allowed parameters: fen, mode, maxDropCp, minAdvantageCp, maxResults, timeoutMs.`,
+            `Unsupported parameter "${key}". Allowed parameters: fen, mode, maxDropCp, minAdvantageCp, maxResults, trapCheck, timeoutMs.`,
             'UNSUPPORTED_PARAMETER'
           );
         }
@@ -303,6 +304,10 @@ function validateSacrificesBody(config) {
 
       const minAdvantageCp = body.minAdvantageCp === undefined ? 1 : Number(body.minAdvantageCp);
       const maxResults = body.maxResults === undefined ? 4 : Number(body.maxResults);
+      if (body.trapCheck !== undefined && typeof body.trapCheck !== 'boolean') {
+        throw new ValidationError('"trapCheck" must be a boolean.', 'INVALID_TYPE');
+      }
+      const trapCheck = Boolean(body.trapCheck);
 
       if (!Number.isInteger(minAdvantageCp) || minAdvantageCp < 0 || minAdvantageCp > 500) {
         throw new ValidationError('"minAdvantageCp" must be an integer between 0 and 500.', 'INVALID_RANGE');
@@ -320,6 +325,7 @@ function validateSacrificesBody(config) {
         maxDropCp,
         minAdvantageCp,
         maxResults,
+        trapCheck,
         timeoutMs,
       };
       next();
