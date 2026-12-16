@@ -26,6 +26,8 @@ const _savedSoftMistakesCount = readIntRange('ch_soft_mistakes_count', 3, 1, 4);
 const _savedSacFinderModeRaw = localStorage.getItem('ch_sac_finder_mode') || 'balanced';
 const _savedSacFinderMode = ['strict', 'balanced', 'pure'].includes(_savedSacFinderModeRaw) ? _savedSacFinderModeRaw : 'balanced';
 const _savedSacFinderTrapCheck = localStorage.getItem('ch_sac_finder_trap_check') === 'true';
+const _savedClassLabDepthPresetRaw = localStorage.getItem('ch_class_lab_depth_preset') || 'green';
+const _savedClassLabDepthPreset = ['green', '12', '15', '18', '20'].includes(_savedClassLabDepthPresetRaw) ? _savedClassLabDepthPresetRaw : 'green';
 function normalizeEngineProvider(provider) {
     if (provider === 'wasm') return 'wasm';
     if (provider === 'mujahi') return 'mujahi';
@@ -51,6 +53,7 @@ const SUPER_MODE_FEATURES = [
     { key: 'softMistakes', label: 'Soft mistake finder', group: 'Engine insights' },
     { key: 'sacFinder', label: 'SAC FINDER', group: 'Engine insights' },
     { key: 'moveLab', label: 'MoveLab', group: 'Engine insights' },
+    { key: 'classLab', label: 'ClassLab BETA', group: 'Engine insights' },
     { key: 'opponentBestMove', label: 'Opponent best move', group: 'Engine insights' },
     { key: 'engineTelemetry', label: 'Engine telemetry (NPS)', group: 'Position lookups' },
     { key: 'evalGraph', label: 'Eval sparkline', group: 'Position lookups' },
@@ -101,6 +104,9 @@ window.chessHelper = {
     sacFinder: {
         mode: _savedSacFinderMode,
         trapCheck: _savedSacFinderTrapCheck
+    },
+    classLab: {
+        depthPreset: _savedClassLabDepthPreset
     },
     arrows: {
         d15: { depth: _savedD15, show: _savedShowD15, color: '#4ade80' },
@@ -707,7 +713,8 @@ input:checked+.ch-slider:before {
 }
 .ch-soft-mistakes-dock,
 .ch-sac-finder-dock,
-.ch-move-lab-dock {
+.ch-move-lab-dock,
+.ch-class-lab-dock {
   pointer-events: auto;
   max-width: 100%;
 }
@@ -976,6 +983,112 @@ input:checked+.ch-slider:before {
   font-size: 10px;
   line-height: 1.3;
 }
+.ch-class-lab-card {
+  margin: -4px 0 12px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid rgba(34, 211, 238, 0.30);
+  background: rgba(34, 211, 238, 0.06);
+}
+.ch-class-lab-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+  color: var(--ch-text-secondary);
+  font-size: 10px;
+}
+.ch-class-lab-head strong {
+  color: #a5f3fc;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.ch-class-lab-head strong span:not(.ch-class-lab-beta-tag) {
+  color: var(--ch-text-secondary);
+  font-size: 9px;
+  font-weight: 600;
+  letter-spacing: 0;
+  text-transform: none;
+}
+.ch-class-lab-beta-tag {
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: rgba(34, 211, 238, 0.18);
+  border: 1px solid rgba(34, 211, 238, 0.45);
+  color: #67e8f9;
+  font-size: 8px;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+.ch-class-lab-scan-btn {
+  padding: 3px 9px;
+  border: 1px solid rgba(34, 211, 238, 0.5);
+  border-radius: 6px;
+  background: rgba(34, 211, 238, 0.18);
+  color: #cffafe;
+  font: 700 10px/1.2 var(--ch-font);
+  cursor: pointer;
+  transition: background 0.15s ease, transform 0.15s ease;
+}
+.ch-class-lab-scan-btn:hover:not(:disabled) {
+  background: rgba(34, 211, 238, 0.3);
+}
+.ch-class-lab-scan-btn:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+.ch-class-lab-dock-bar {
+  border-color: rgba(34, 211, 238, 0.42);
+}
+.ch-class-lab-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 7px;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(34, 211, 238, 0.28);
+  color: var(--ch-text-primary);
+  font: 600 10px/1.25 var(--ch-font);
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+.ch-class-lab-chip:hover {
+  background: rgba(34, 211, 238, 0.16);
+  border-color: rgba(34, 211, 238, 0.58);
+}
+.ch-class-lab-chip.is-active {
+  background: rgba(34, 211, 238, 0.24);
+  border-color: #22d3ee;
+}
+.ch-class-lab-chip .ch-cl-badge {
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 0.01em;
+}
+.ch-class-lab-chip.is-brilliant { border-color: rgba(34, 211, 238, 0.48); }
+.ch-class-lab-chip.is-brilliant .ch-cl-badge { color: #22d3ee; }
+.ch-class-lab-chip.is-great { border-color: rgba(56, 189, 248, 0.48); }
+.ch-class-lab-chip.is-great .ch-cl-badge { color: #38bdf8; }
+.ch-class-lab-chip.is-tricky { border-color: rgba(192, 132, 252, 0.48); }
+.ch-class-lab-chip.is-tricky .ch-cl-badge { color: #c084fc; }
+.ch-class-lab-chip strong {
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.01em;
+}
+.ch-class-lab-chip .ch-cl-sub {
+  color: var(--ch-text-secondary);
+  font-size: 9px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
 `;
 
 const BOARD_SHADOW_CSS = `
@@ -1040,6 +1153,8 @@ const BOARD_SHADOW_CSS = `
 .ch-arrow-svg-sacFinder { z-index: 998; }
 .ch-arrow-svg-moveLab { z-index: 999; }
 .ch-arrow-svg-moveLabReply { z-index: 998; }
+.ch-arrow-svg-classLab { z-index: 999; }
+.ch-arrow-svg-classLabReply { z-index: 998; }
 
 .ch-board-overlay-inner.tab-hidden .ch-arrow-line { animation-play-state: paused !important; }
 @media (prefers-reduced-motion: reduce) {
@@ -1178,6 +1293,7 @@ function applyAccessBlockedUI(blocked, installId = '', reason = '') {
     const dock = uiEl('ch-soft-mistakes-dock');
     const sacDock = uiEl('ch-sac-finder-dock');
     const moveLabDock = uiEl('ch-move-lab-dock');
+    const classLabDock = uiEl('ch-class-lab-dock');
     const idCode = uiEl('ch-blocked-install-id');
     const reasonText = uiEl('ch-blocked-reason');
     if (idCode) {
@@ -1203,6 +1319,9 @@ function applyAccessBlockedUI(blocked, installId = '', reason = '') {
     }
     if (moveLabDock && blocked) {
         moveLabDock.style.display = 'none';
+    }
+    if (classLabDock && blocked) {
+        classLabDock.style.display = 'none';
     }
     if (blocked) {
         clearAllArrowsDomOnly();
@@ -1381,6 +1500,14 @@ function initUI() {
                 <div id="ch-move-lab-result" class="ch-move-lab-result"><span class="ch-soft-mistakes-status">Enter a move (e.g. Nf3, exd5, O-O, g1f3)</span></div>
             </section>
 
+            <section id="ch-class-lab-card" class="ch-class-lab-card" style="display:none;" title="BETA Chess.com-style classifier for Brilliant (!!), Great (!), and Tricky moves">
+                <div class="ch-class-lab-head">
+                    <strong>CLASSLAB <span class="ch-class-lab-beta-tag">BETA</span> <span id="ch-class-lab-depth-label">D${_savedClassLabDepthPreset === 'green' ? _savedD15 : _savedClassLabDepthPreset}</span></strong>
+                    <button type="button" id="ch-btn-class-lab-scan" class="ch-class-lab-scan-btn" title="Scan on-demand for Brilliant (!!), Great (!), and Tricky moves">Scan</button>
+                </div>
+                <div id="ch-class-lab-list" class="ch-soft-mistakes-list"><span class="ch-soft-mistakes-status">Click Scan to find !! / ! / 🎭 moves (BETA)</span></div>
+            </section>
+
             <div class="ch-row" style="margin-bottom: 12px;" id="ch-premium-block">
                 <span class="ch-label" style="color: #FFD700; display:flex; align-items:center;">
                     Human Style 👑 <button class="ch-info-btn" id="ch-human-info">i</button>
@@ -1527,6 +1654,22 @@ function initUI() {
                 <div class="ch-super-settings-group-title">MoveLab (on-demand)</div>
                 <p class="ch-autoplay-delay-note" id="ch-move-lab-settings-note" style="margin-top:0;">Enter any move (SAN like Nf3, O-O, exd5 or UCI like g1f3) to see its eval (+0.01 / -0.53) and opponent reply arrow. Uses green arrow depth (currently D${_savedD15}).</p>
             </section>
+            <section class="ch-super-settings-group ch-super-options-group ch-soft-mistakes-settings-group">
+                <div class="ch-super-settings-group-title">ClassLab (Beta · on-demand)</div>
+                <div class="ch-soft-mistakes-settings-options" id="ch-class-lab-settings-options" data-disabled="${window.chessHelper.superModeFeatures.classLab ? 'false' : 'true'}">
+                    <label class="ch-autoplay-source-field" for="ch-class-lab-depth-preset">
+                        <span>Scan depth</span>
+                        <select id="ch-class-lab-depth-preset" class="ch-autoplay-source-select">
+                            <option value="green" ${_savedClassLabDepthPreset === 'green' ? 'selected' : ''}>Follow Green (D${_savedD15})</option>
+                            <option value="12" ${_savedClassLabDepthPreset === '12' ? 'selected' : ''}>Depth 12 (Fast)</option>
+                            <option value="15" ${_savedClassLabDepthPreset === '15' ? 'selected' : ''}>Depth 15 (Balanced)</option>
+                            <option value="18" ${_savedClassLabDepthPreset === '18' ? 'selected' : ''}>Depth 18 (Deep)</option>
+                            <option value="20" ${_savedClassLabDepthPreset === '20' ? 'selected' : ''}>Depth 20 (Max)</option>
+                        </select>
+                    </label>
+                </div>
+                <p class="ch-autoplay-delay-note" id="ch-class-lab-settings-note">Experimental Chess.com-style classifier for Brilliant (!!), Great (!), and Tricky (🎭) moves. Uses ${_savedClassLabDepthPreset === 'green' ? `green arrow depth (currently D${_savedD15})` : `preset depth D${_savedClassLabDepthPreset}`}.</p>
+            </section>
             <div class="ch-super-settings-actions">
                 <button type="button" class="ch-btn ch-btn-secondary" id="ch-supermode-review">Review this session</button>
                 <button type="button" class="ch-btn ch-btn-secondary" id="ch-supermode-clear" title="Turn off all SuperMode overlays">Clear all</button>
@@ -1652,9 +1795,24 @@ function initUI() {
             <button type="button" id="ch-dock-clear-move-lab" class="ch-sm-dock-close" style="display:none;" title="Clear MoveLab result" aria-label="Clear MoveLab result">✕</button>
         </form>`;
 
+    const classLabDockEl = document.createElement('div');
+    classLabDockEl.id = 'ch-class-lab-dock';
+    classLabDockEl.className = 'ch-class-lab-dock';
+    classLabDockEl.style.display = 'none';
+    classLabDockEl.setAttribute('role', 'region');
+    classLabDockEl.setAttribute('aria-label', 'ClassLab Beta');
+    classLabDockEl.innerHTML = `
+        <div class="ch-sm-dock-bar ch-class-lab-dock-bar">
+            <button type="button" id="ch-dock-class-lab-scan" class="ch-class-lab-scan-btn" title="Scan on-demand for Brilliant (!!), Great (!), and Tricky (🎭) moves (BETA)">Scan</button>
+            <span id="ch-dock-class-lab-range" class="ch-sm-dock-range">CLASSLAB BETA · D${_savedClassLabDepthPreset === 'green' ? _savedD15 : _savedClassLabDepthPreset}</span>
+            <div id="ch-dock-class-lab-list" class="ch-soft-mistakes-list ch-sm-dock-list"></div>
+            <button type="button" id="ch-dock-clear-class-lab" class="ch-sm-dock-close" style="display:none;" title="Clear ClassLab Beta results" aria-label="Clear ClassLab Beta results">✕</button>
+        </div>`;
+
     insightsDocksEl.appendChild(softMistakesDockEl);
     insightsDocksEl.appendChild(sacFinderDockEl);
     insightsDocksEl.appendChild(moveLabDockEl);
+    insightsDocksEl.appendChild(classLabDockEl);
 
     rootEl.appendChild(bubbleEl);
     rootEl.appendChild(insightsDocksEl);
@@ -1682,6 +1840,7 @@ function initUI() {
     if (window.chessHelperEngine?.refreshSoftMistakesCard) window.chessHelperEngine.refreshSoftMistakesCard();
     if (window.chessHelperEngine?.refreshSacFinderCard) window.chessHelperEngine.refreshSacFinderCard();
     if (window.chessHelperEngine?.refreshMoveLabCard) window.chessHelperEngine.refreshMoveLabCard();
+    if (window.chessHelperEngine?.refreshClassLabCard) window.chessHelperEngine.refreshClassLabCard();
 }
 
 // --- DRAG LOGIC ---
@@ -1696,7 +1855,7 @@ function setupDragEvents() {
 }
 function dragStart(e) {
     const path = e.composedPath ? e.composedPath() : [];
-    if (path.some(n => n === panelEl || n?.id === 'ch-insights-docks' || n?.id === 'ch-soft-mistakes-dock' || n?.id === 'ch-sac-finder-dock' || n?.id === 'ch-move-lab-dock')) return;
+    if (path.some(n => n === panelEl || n?.id === 'ch-insights-docks' || n?.id === 'ch-soft-mistakes-dock' || n?.id === 'ch-sac-finder-dock' || n?.id === 'ch-move-lab-dock' || n?.id === 'ch-class-lab-dock')) return;
     drag.active = true;
     drag.lastTime = Date.now();
     if (e.type === 'touchstart') {
@@ -1902,6 +2061,7 @@ function setupButtonEvents() {
                 if (window.chessHelperEngine?.refreshSoftMistakesCard) window.chessHelperEngine.refreshSoftMistakesCard();
                 if (window.chessHelperEngine?.refreshSacFinderCard) window.chessHelperEngine.refreshSacFinderCard();
                 if (window.chessHelperEngine?.refreshMoveLabCard) window.chessHelperEngine.refreshMoveLabCard();
+                if (window.chessHelperEngine?.refreshClassLabCard) window.chessHelperEngine.refreshClassLabCard();
                 window.syncStreamerCompanion(true);
                 pingStreamerCompanion();
             } else {
@@ -1916,6 +2076,7 @@ function setupButtonEvents() {
                 if (window.chessHelperEngine?.refreshSoftMistakesCard) window.chessHelperEngine.refreshSoftMistakesCard();
                 if (window.chessHelperEngine?.refreshSacFinderCard) window.chessHelperEngine.refreshSacFinderCard();
                 if (window.chessHelperEngine?.refreshMoveLabCard) window.chessHelperEngine.refreshMoveLabCard();
+                if (window.chessHelperEngine?.refreshClassLabCard) window.chessHelperEngine.refreshClassLabCard();
                 if (window.chessHelperEngine?.triggerAutoPlay) window.chessHelperEngine.triggerAutoPlay();
             }
         }, { signal });
@@ -2073,6 +2234,7 @@ function setupButtonEvents() {
         if (window.chessHelperEngine?.refreshSoftMistakesCard) window.chessHelperEngine.refreshSoftMistakesCard();
         if (window.chessHelperEngine?.refreshSacFinderCard) window.chessHelperEngine.refreshSacFinderCard();
         if (window.chessHelperEngine?.refreshMoveLabCard) window.chessHelperEngine.refreshMoveLabCard();
+        if (window.chessHelperEngine?.refreshClassLabCard) window.chessHelperEngine.refreshClassLabCard();
     }, { signal });
 
     uiEl('ch-toggle-autoplay').addEventListener('change', (e) => {
@@ -2102,11 +2264,14 @@ function setupButtonEvents() {
             window.clearArrow('sacFinder');
             window.clearArrow('moveLab');
             window.clearArrow('moveLabReply');
+            window.clearArrow('classLab');
+            window.clearArrow('classLabReply');
         }
         if (window.chessHelperEngine?.refreshSuperMode) window.chessHelperEngine.refreshSuperMode();
         if (window.chessHelperEngine?.refreshSoftMistakesCard) window.chessHelperEngine.refreshSoftMistakesCard();
         if (window.chessHelperEngine?.refreshSacFinderCard) window.chessHelperEngine.refreshSacFinderCard();
         if (window.chessHelperEngine?.refreshMoveLabCard) window.chessHelperEngine.refreshMoveLabCard();
+        if (window.chessHelperEngine?.refreshClassLabCard) window.chessHelperEngine.refreshClassLabCard();
     }, { signal });
 
     uiEl('ch-supermode-settings').addEventListener('click', () => superSettingsOverlay.classList.add('visible'), { signal });
@@ -2194,6 +2359,55 @@ function setupButtonEvents() {
     if (sacFinderModeSelect) sacFinderModeSelect.addEventListener('change', saveSacFinderConfig, { signal });
     if (sacFinderTrapCheckInput) sacFinderTrapCheckInput.addEventListener('change', saveSacFinderConfig, { signal });
 
+    const classLabScanBtn = uiEl('ch-btn-class-lab-scan');
+    if (classLabScanBtn) {
+        classLabScanBtn.addEventListener('click', () => {
+            if (window.chessHelperEngine?.findClassLab) window.chessHelperEngine.findClassLab();
+        }, { signal });
+    }
+    const classLabDockScanBtn = uiEl('ch-dock-class-lab-scan');
+    if (classLabDockScanBtn) {
+        classLabDockScanBtn.addEventListener('click', () => {
+            if (window.chessHelperEngine?.findClassLab) window.chessHelperEngine.findClassLab();
+        }, { signal });
+    }
+    const classLabDockClearBtn = uiEl('ch-dock-clear-class-lab');
+    if (classLabDockClearBtn) {
+        classLabDockClearBtn.addEventListener('click', () => {
+            if (window.chessHelperEngine?.clearClassLab) window.chessHelperEngine.clearClassLab();
+        }, { signal });
+    }
+
+    const classLabSettingsOptions = uiEl('ch-class-lab-settings-options');
+    const classLabDepthSelect = uiEl('ch-class-lab-depth-preset');
+    const classLabSettingsNote = uiEl('ch-class-lab-settings-note');
+    const syncClassLabSettingsAvailability = () => {
+        if (classLabSettingsOptions) {
+            classLabSettingsOptions.dataset.disabled = String(!window.chessHelper.superModeFeatures.classLab);
+        }
+        const preset = window.chessHelper.classLab?.depthPreset || 'green';
+        const greenDepth = window.chessHelper.arrows?.d15?.depth || _savedD15;
+        if (classLabDepthSelect) {
+            const greenOpt = classLabDepthSelect.querySelector('option[value="green"]');
+            if (greenOpt) greenOpt.textContent = `Follow Green (D${greenDepth})`;
+        }
+        if (classLabSettingsNote) {
+            const depthDesc = preset === 'green' ? `green arrow depth (currently D${greenDepth})` : `preset depth D${preset}`;
+            classLabSettingsNote.textContent = `Experimental Chess.com-style classifier for Brilliant (!!), Great (!), and Tricky (🎭) moves. Uses ${depthDesc}.`;
+        }
+    };
+    syncClassLabSettingsAvailability();
+    if (classLabDepthSelect) {
+        classLabDepthSelect.addEventListener('change', (e) => {
+            const preset = ['green', '12', '15', '18', '20'].includes(e.target.value) ? e.target.value : 'green';
+            e.target.value = preset;
+            window.chessHelper.classLab = { depthPreset: preset };
+            localStorage.setItem('ch_class_lab_depth_preset', preset);
+            syncClassLabSettingsAvailability();
+            if (window.chessHelperEngine?.refreshClassLabCard) window.chessHelperEngine.refreshClassLabCard();
+        }, { signal });
+    }
+
     superSettingsOverlay.querySelectorAll('[data-super-feature]').forEach(input => {
         input.addEventListener('change', (e) => {
             const key = e.target.dataset.superFeature;
@@ -2216,6 +2430,14 @@ function setupButtonEvents() {
                     window.clearArrow('moveLabReply');
                 }
                 if (window.chessHelperEngine?.refreshMoveLabCard) window.chessHelperEngine.refreshMoveLabCard();
+            }
+            if (key === 'classLab') {
+                syncClassLabSettingsAvailability();
+                if (!e.target.checked) {
+                    window.clearArrow('classLab');
+                    window.clearArrow('classLabReply');
+                }
+                if (window.chessHelperEngine?.refreshClassLabCard) window.chessHelperEngine.refreshClassLabCard();
             }
             if (window.chessHelperEngine?.refreshSuperMode) window.chessHelperEngine.refreshSuperMode();
         }, { signal });
@@ -2260,13 +2482,17 @@ function setupButtonEvents() {
         });
         syncSoftMistakesSettingsAvailability();
         syncSacFinderSettingsAvailability();
+        syncClassLabSettingsAvailability();
         window.clearArrow('softMistake');
         window.clearArrow('sacFinder');
         window.clearArrow('moveLab');
         window.clearArrow('moveLabReply');
+        window.clearArrow('classLab');
+        window.clearArrow('classLabReply');
         if (window.chessHelperEngine?.refreshSoftMistakesCard) window.chessHelperEngine.refreshSoftMistakesCard();
         if (window.chessHelperEngine?.refreshSacFinderCard) window.chessHelperEngine.refreshSacFinderCard();
         if (window.chessHelperEngine?.refreshMoveLabCard) window.chessHelperEngine.refreshMoveLabCard();
+        if (window.chessHelperEngine?.refreshClassLabCard) window.chessHelperEngine.refreshClassLabCard();
         if (window.chessHelperEngine?.refreshSuperMode) window.chessHelperEngine.refreshSuperMode();
     }, { signal });
 
@@ -2284,7 +2510,9 @@ function setupButtonEvents() {
                 if (mlNote) {
                     mlNote.textContent = `Enter any move (SAN like Nf3, O-O, exd5 or UCI like g1f3) to see its eval (+0.01 / -0.53) and opponent reply arrow. Uses green arrow depth (currently D${val}).`;
                 }
+                syncClassLabSettingsAvailability();
                 if (window.chessHelperEngine?.refreshMoveLabCard) window.chessHelperEngine.refreshMoveLabCard();
+                if (window.chessHelperEngine?.refreshClassLabCard) window.chessHelperEngine.refreshClassLabCard();
             }
             if (window.chessHelperEngine?.triggerAutoPlay) window.chessHelperEngine.triggerAutoPlay();
         }, { signal });
@@ -2474,6 +2702,8 @@ const ARROW_CONFIG = {
     sacFinder:    { stroke: '#fb7185', hlStart: 'rgba(244,63,94,0.28)',   hlEnd: 'rgba(244,63,94,0.50)',   speed: 0.95  },
     moveLab:      { stroke: '#818cf8', hlStart: 'rgba(129,140,248,0.32)', hlEnd: 'rgba(129,140,248,0.54)', speed: 1.05  },
     moveLabReply: { stroke: '#fb923c', hlStart: 'rgba(251,146,60,0.28)',  hlEnd: 'rgba(251,146,60,0.48)',  speed: 0.85  },
+    classLab:     { stroke: '#22d3ee', hlStart: 'rgba(34,211,238,0.32)',  hlEnd: 'rgba(34,211,238,0.55)',  speed: 1.0   },
+    classLabReply:{ stroke: '#f472b6', hlStart: 'rgba(244,114,182,0.28)', hlEnd: 'rgba(244,114,182,0.48)', speed: 0.85  },
 };
 
 const _colToNum = { 'a': 1, 'b': 2, 'c': 3, 'd': 4, 'e': 5, 'f': 6, 'g': 7, 'h': 8 };
@@ -2486,6 +2716,7 @@ window.chessHelperStreamerState = {
     softMistakes: null,
     sacFinder: null,
     moveLab: null,
+    classLab: null,
     fen: '',
 };
 
@@ -2537,6 +2768,7 @@ function sendStreamerPayload() {
         softMistakes: window.chessHelperStreamerState.softMistakes || null,
         sacFinder: window.chessHelperStreamerState.sacFinder || null,
         moveLab: window.chessHelperStreamerState.moveLab || null,
+        classLab: window.chessHelperStreamerState.classLab || null,
         updatedAt: Date.now(),
     };
     try {

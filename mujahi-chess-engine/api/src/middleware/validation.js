@@ -398,6 +398,66 @@ function validateMoveLabBody(config) {
   };
 }
 
+const ALLOWED_CLASS_LAB_FIELDS = new Set([
+  'fen',
+  'depth',
+  'maxResults',
+  'timeoutMs',
+]);
+
+function validateClassLabBody(config) {
+  return (req, res, next) => {
+    try {
+      const body = req.body;
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        throw new ValidationError('Request body must be a JSON object.', 'INVALID_BODY');
+      }
+
+      for (const key of Object.keys(body)) {
+        if (!ALLOWED_CLASS_LAB_FIELDS.has(key)) {
+          throw new ValidationError(
+            `Unsupported parameter "${key}". Allowed parameters: fen, depth, maxResults, timeoutMs.`,
+            'UNSUPPORTED_PARAMETER'
+          );
+        }
+      }
+
+      const fenResult = validateFen(body.fen);
+      if (!fenResult.valid) {
+        throw new ValidationError(fenResult.error, 'INVALID_FEN');
+      }
+
+      const maxDepth = config.engine.maxDepth;
+      const defaultDepth = config.engine.defaultDepth;
+      const depth = body.depth === undefined ? defaultDepth : Number(body.depth);
+      if (!Number.isInteger(depth) || depth < 1 || depth > maxDepth) {
+        throw new ValidationError(
+          `"depth" must be an integer between 1 and ${maxDepth}.`,
+          'INVALID_DEPTH'
+        );
+      }
+
+      const maxResults = body.maxResults === undefined ? 4 : Number(body.maxResults);
+      if (!Number.isInteger(maxResults) || maxResults < 1 || maxResults > 6) {
+        throw new ValidationError('"maxResults" must be an integer between 1 and 6.', 'INVALID_COUNT');
+      }
+
+      const timeoutMs = parseTimeoutMs(body.timeoutMs, config);
+
+      req.validatedClassLab = {
+        fen: fenResult.fen,
+        sideToMove: fenResult.sideToMove,
+        depth,
+        maxResults,
+        timeoutMs,
+      };
+      next();
+    } catch (err) {
+      next(err);
+    }
+  };
+}
+
 module.exports = {
   ValidationError,
   validateAnalyzeBody,
@@ -405,4 +465,5 @@ module.exports = {
   validateSoftMistakesBody,
   validateSacrificesBody,
   validateMoveLabBody,
+  validateClassLabBody,
 };

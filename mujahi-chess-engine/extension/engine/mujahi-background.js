@@ -166,6 +166,37 @@ async function analyzeMoveLab({ baseUrl, fen, move, depth, timeoutMs, licenseKey
   return payload;
 }
 
+async function analyzeClassLab({ baseUrl, fen, depth, maxResults, timeoutMs, licenseKey, installId, signal }) {
+  const url = `${normalizeBaseUrl(baseUrl)}/v1/analyze/classify`;
+  const headers = {
+    'Content-Type': 'application/json',
+    Accept: 'application/json',
+  };
+  if (typeof licenseKey === 'string' && licenseKey.trim()) {
+    headers['X-License-Key'] = licenseKey.trim().toUpperCase();
+  }
+  if (typeof installId === 'string' && installId.trim()) {
+    headers['X-Install-Id'] = installId.trim();
+  }
+  const res = await fetch(url, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      fen,
+      ...(Number.isInteger(depth) ? { depth } : {}),
+      ...(Number.isInteger(maxResults) ? { maxResults } : {}),
+      ...(timeoutMs ? { timeoutMs } : {}),
+    }),
+    signal,
+  });
+
+  const payload = await res.json().catch(() => null);
+  if (!res.ok) {
+    throw buildApiError(res.status, payload, 'MUJAHI ClassLab');
+  }
+  return payload;
+}
+
 async function analyzeStream({ baseUrl, fen, depths, timeoutMs, clientSessionId, licenseKey, installId, signal, onEvent }) {
   const sessionId = clientSessionId || getSessionId();
   const url = `${normalizeBaseUrl(baseUrl)}/v1/analyze/stream`;
@@ -717,6 +748,31 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         sendResponse({
           ok: false,
           error: err?.message || 'MUJAHI MoveLab request failed',
+          status: err?.status || 0,
+          code: err?.code || '',
+          extensionId: chrome.runtime?.id || '',
+        })
+      );
+    return true;
+  }
+
+  if (msg.type === 'MUJAHI_CLASS_LAB') {
+    const controller = new AbortController();
+    analyzeClassLab({
+      baseUrl: msg.baseUrl,
+      fen: msg.fen,
+      depth: Number.isInteger(msg.depth) ? msg.depth : undefined,
+      maxResults: Number.isInteger(msg.maxResults) ? msg.maxResults : undefined,
+      timeoutMs: msg.timeoutMs,
+      licenseKey: msg.licenseKey,
+      installId: msg.installId,
+      signal: controller.signal,
+    })
+      .then((payload) => sendResponse({ ok: true, payload }))
+      .catch((err) =>
+        sendResponse({
+          ok: false,
+          error: err?.message || 'MUJAHI ClassLab request failed',
           status: err?.status || 0,
           code: err?.code || '',
           extensionId: chrome.runtime?.id || '',

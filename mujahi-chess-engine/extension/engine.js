@@ -174,6 +174,11 @@ const moveLabCache = new Map();
 let moveLabController = null;
 let moveLabCurrentFen = '';
 let moveLabLastState = { fen: '', status: 'Enter a move (e.g. Nf3, exd5, O-O, g1f3)', result: null, sourceLabel: '' };
+const classLabCache = new Map();
+let classLabController = null;
+let classLabCurrentFen = '';
+let classLabSelectedMove = '';
+let classLabLastState = { fen: '', status: 'Click Scan to find !! / ! / 🎭 moves (BETA)', candidates: [], sourceLabel: '', effectiveDepth: null };
 function setBoundedCache(cache, key, value, limit = 300) { cache.delete(key); cache.set(key, value); if (cache.size > limit) cache.delete(cache.keys().next().value); }
 
 // --- LOCAL STOCKFISH 19 WASM BRIDGE ---
@@ -874,6 +879,9 @@ function clearFenCache() {
     sacFinderLastState = { fen: '', status: 'Click Find to scan sacrifice moves', candidates: [], sourceLabel: '' };
     moveLabCache.clear();
     moveLabLastState = { fen: '', status: 'Enter a move (e.g. Nf3, exd5, O-O, g1f3)', result: null, sourceLabel: '' };
+    classLabCache.clear();
+    classLabSelectedMove = '';
+    classLabLastState = { fen: '', status: 'Click Scan to find !! / ! / 🎭 moves (BETA)', candidates: [], sourceLabel: '', effectiveDepth: null };
     trackedCastling = null;
     trackedCastlingBoard = null;
     log("FEN cache cleared");
@@ -3685,6 +3693,817 @@ async function analyzeMoveLab(rawInput) {
     }
 }
 
+// --- CLASSLAB [BETA] (CHESS.COM-STYLE MOVE CLASSIFIER) ---
+function getClassLabConfig() {
+    const cfg = window.chessHelper || {};
+    const presetRaw = cfg.classLab?.depthPreset || localStorage.getItem('ch_class_lab_depth_preset') || 'green';
+    const depthPreset = ['green', '12', '15', '18', '20'].includes(presetRaw) ? presetRaw : 'green';
+    const rawGreen = cfg.arrows?.d15?.depth ?? localStorage.getItem('ch_depth_d15');
+    const parsedGreen = Number.parseInt(rawGreen, 10);
+    const greenDepth = Math.max(1, Math.min(20, Number.isFinite(parsedGreen) ? parsedGreen : 15));
+    const chosenDepth = depthPreset === 'green' ? greenDepth : Number.parseInt(depthPreset, 10);
+    const effectiveDepth = Math.max(6, Math.min(20, Number.isFinite(chosenDepth) ? chosenDepth : 15));
+    return {
+        enabled: cfg.masterToggle !== false && !!cfg.superModeEnabled && !!cfg.superModeFeatures?.classLab,
+        depthPreset,
+        greenDepth,
+        effectiveDepth,
+        maxResults: 4
+    };
+}
+
+function getClassLabMoverWinPercent(score) {
+    if (!score) return null;
+    if (score.type === 'mate') {
+        if (score.mate > 0) return 100;
+        if (score.mate < 0) return 0;
+        return 50;
+    }
+    return computeWhiteWinPercent({ rawCp: score.cp, mate: null });
+}
+
+function getClassLabEffectiveCp(score) {
+    if (!score) return null;
+    if (score.type === 'cp') return score.cp;
+    if (score.mate > 0) return 9900 - Math.min(90, score.mate) * 25;
+    if (score.mate < 0) return -9900 + Math.min(90, Math.abs(score.mate)) * 25;
+    return 0;
+}
+
+function formatClassLabScoreFields(score) {
+    if (!score) {
+        return { evalCp: null, evalPawns: null, mate: null, evalLabel: '—' };
+    }
+    if (score.type === 'mate') {
+        return {
+            evalCp: null,
+            evalPawns: score.whiteMate > 0 ? 99 : -99,
+            mate: score.whiteMate,
+            evalLabel: formatMoveLabEvalLabel({ whiteMate: score.whiteMate })
+        };
+    }
+    const whiteCp = score.whiteCp;
+    return {
+        evalCp: whiteCp,
+        evalPawns: Number((whiteCp / 100).toFixed(2)),
+        mate: null,
+        evalLabel: formatMoveLabEvalLabel({ whiteCp })
+    };
+}
+
+function evaluateClassLabOppLineForMover(line, activeColor) {
+    const score = getMoverScoreFromLocalLine(line, activeColor);
+    if (!score) return null;
+    return {
+        score,
+        winPct: getClassLabMoverWinPercent(score),
+        effCp: getClassLabEffectiveCp(score)
+    };
+}
+
+function classLabReasonMessage(reason, depth = 15) {
+    if (reason === 'terminal') return 'Position is terminal';
+    if (reason === 'only_move') return 'Only 1 legal move in position';
+    if (reason === 'already_crushing') return 'Already crushing — no !! needed (BETA)';
+    return `No !! / ! / 🎭 found at D${depth} (BETA)`;
+}
+
+function enrichClassLabCandidatesWithSan(fen, candidates) {
+    return (Array.isArray(candidates) ? candidates : []).map(cand => {
+        if (!cand || !cand.move) return cand;
+        const afterFen = applyUciMoveToSacFen(fen, cand.move);
+        const san = cand.san || getSanForUciOnFen(fen, cand.move);
+        const replySan = cand.opponentReply && afterFen
+            ? (cand.replySan || getSanForUciOnFen(afterFen, cand.opponentReply))
+            : '';
+        let punishSan = '';
+        if (cand.opponentReply && cand.punishMove && afterFen) {
+            const afterOppFen = applyUciMoveToSacFen(afterFen, cand.opponentReply);
+            if (afterOppFen) punishSan = getSanForUciOnFen(afterOppFen, cand.punishMove);
+        }
+        return {
+            ...cand,
+            san,
+            replySan,
+            punishSan
+        };
+    });
+}
+
+function buildClassLabChip(cand, state) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    const tierClass = cand.classification === 'brilliant'
+        ? 'is-brilliant'
+        : cand.classification === 'great'
+            ? 'is-great'
+            : 'is-tricky';
+    btn.className = `ch-class-lab-chip ${tierClass}${classLabSelectedMove === cand.move ? ' is-active' : ''}`;
+
+    const badgeText = cand.badge || (cand.classification === 'brilliant' ? '!!' : (cand.classification === 'great' ? '!' : '🎭'));
+    const moveLabel = cand.san || fmtMoveArrow(cand.move);
+    const replySuffix = cand.opponentReply ? ` vs ${cand.replySan || fmtMoveArrow(cand.opponentReply)}` : '';
+    const subLabel = `${cand.evalLabel || '—'}${replySuffix}`;
+
+    const badgeEl = document.createElement('span');
+    badgeEl.className = 'ch-cl-badge';
+    badgeEl.textContent = badgeText;
+
+    const moveEl = document.createElement('strong');
+    moveEl.textContent = moveLabel;
+
+    const subEl = document.createElement('span');
+    subEl.className = 'ch-cl-sub';
+    subEl.textContent = subLabel;
+
+    btn.append(badgeEl, moveEl, subEl);
+    btn.title = `${badgeText} ${moveLabel} · ${cand.evalLabel || ''} (${cand.moverWinPercent ?? '?'}% Win @ D${cand.depth || state.effectiveDepth || 15})${cand.reasonText ? ` · ${cand.reasonText}` : ''} · Click to play`;
+
+    btn.addEventListener('mouseenter', () => {
+        classLabSelectedMove = cand.move;
+        window.drawArrow?.('classLab', cand.move);
+        if (cand.opponentReply) window.drawArrow?.('classLabReply', cand.opponentReply);
+        else window.clearArrow?.('classLabReply');
+    });
+    btn.addEventListener('mouseleave', () => {
+        if (classLabSelectedMove === cand.move) {
+            classLabSelectedMove = '';
+            window.clearArrow?.('classLab');
+            window.clearArrow?.('classLabReply');
+        }
+    });
+    btn.addEventListener('click', async () => {
+        const liveFen = getFEN();
+        const scannedFen = state.fen || classLabCurrentFen;
+        if (!liveFen || (scannedFen && liveFen !== scannedFen)) {
+            renderClassLabState({ fen: liveFen || '', status: 'Board changed — click Scan again', candidates: [], sourceLabel: '' });
+            return;
+        }
+        if ((liveFen.split(' ')[1] || 'w') !== getMyColor()) {
+            window.showCustomModal?.('Wait for your turn', 'You can only play a ClassLab move on your turn.');
+            return;
+        }
+        classLabSelectedMove = '';
+        window.clearArrow?.('classLab');
+        window.clearArrow?.('classLabReply');
+        for (const chip of (window.chessHelperUi?.queryAll?.('.ch-class-lab-chip') || [])) chip.disabled = true;
+        try {
+            await makeMove(cand.move);
+        } finally {
+            clearClassLab();
+        }
+    });
+    return btn;
+}
+
+function renderClassLabState(state = classLabLastState) {
+    classLabLastState = state;
+    const uiGet = id => window.chessHelperUi?.getEl?.(id) || null;
+    const card = uiGet('ch-class-lab-card');
+    const list = uiGet('ch-class-lab-list');
+    const depthEl = uiGet('ch-class-lab-depth-label');
+    const scanBtn = uiGet('ch-btn-class-lab-scan');
+
+    const dock = uiGet('ch-class-lab-dock');
+    const dockList = uiGet('ch-dock-class-lab-list');
+    const dockRange = uiGet('ch-dock-class-lab-range');
+    const dockScanBtn = uiGet('ch-dock-class-lab-scan');
+    const dockClearBtn = uiGet('ch-dock-clear-class-lab');
+    if (!card && !dock) return;
+
+    if (isAccessBlocked()) {
+        if (card) card.style.display = 'none';
+        if (dock) dock.style.display = 'none';
+        return;
+    }
+
+    const cfg = getClassLabConfig();
+    const candidates = Array.isArray(state.candidates) ? state.candidates : [];
+    const shownDepth = state.effectiveDepth || cfg.effectiveDepth;
+
+    if (window.chessHelperStreamerState) {
+        window.chessHelperStreamerState.classLab = cfg.enabled ? {
+            status: state.status || '',
+            loading: Boolean(state.loading),
+            depth: shownDepth,
+            candidates: candidates.slice(0, 4).map(c => ({
+                move: c.move,
+                san: c.san || '',
+                classification: c.classification,
+                badge: c.badge,
+                evalLabel: c.evalLabel || '',
+                opponentReply: c.opponentReply || ''
+            }))
+        } : null;
+        window.syncStreamerCompanion?.();
+    }
+
+    if (!cfg.enabled) {
+        if (card) card.style.display = 'none';
+        if (dock) dock.style.display = 'none';
+        return;
+    }
+
+    if (card) card.style.display = 'block';
+    if (dock) dock.style.display = window.chessHelper?.streamerProof ? 'none' : 'block';
+
+    const presetTag = cfg.depthPreset === 'green' ? `D${shownDepth}` : `D${shownDepth}*`;
+    if (depthEl) {
+        depthEl.textContent = state.sourceLabel ? `${presetTag} · ${state.sourceLabel}` : presetTag;
+    }
+    if (dockRange) {
+        dockRange.textContent = state.sourceLabel ? `CLASSLAB BETA · ${presetTag} · ${state.sourceLabel}` : `CLASSLAB BETA · ${presetTag}`;
+    }
+
+    if (scanBtn) {
+        scanBtn.disabled = Boolean(state.loading);
+        scanBtn.textContent = state.loading ? 'Scanning…' : 'Scan';
+    }
+    if (dockScanBtn) {
+        dockScanBtn.disabled = Boolean(state.loading);
+        dockScanBtn.textContent = state.loading ? 'Scanning…' : 'Scan';
+    }
+
+    if (candidates.length && !classLabSelectedMove) {
+        classLabSelectedMove = candidates[0].move;
+        window.drawArrow?.('classLab', candidates[0].move);
+        if (candidates[0].opponentReply) window.drawArrow?.('classLabReply', candidates[0].opponentReply);
+        else window.clearArrow?.('classLabReply');
+    }
+
+    if (list) {
+        list.replaceChildren();
+        if (!candidates.length) {
+            const item = document.createElement('span');
+            item.className = 'ch-soft-mistakes-status';
+            item.textContent = state.status || 'Click Scan to find !! / ! / 🎭 moves (BETA)';
+            list.appendChild(item);
+        } else {
+            for (const cand of candidates) list.appendChild(buildClassLabChip(cand, state));
+        }
+    }
+
+    if (dockList) {
+        dockList.replaceChildren();
+        const isIdlePrompt = !state.loading && !candidates.length && (!state.status || /^Click Scan/i.test(state.status));
+        if (dockClearBtn) {
+            dockClearBtn.style.display = (!isIdlePrompt && !state.loading) ? 'inline-block' : 'none';
+        }
+        if (candidates.length) {
+            for (const cand of candidates) dockList.appendChild(buildClassLabChip(cand, state));
+        } else if (!isIdlePrompt && state.status) {
+            const item = document.createElement('span');
+            item.className = 'ch-soft-mistakes-status';
+            item.textContent = state.status;
+            dockList.appendChild(item);
+        }
+    }
+}
+
+function refreshClassLabCard() {
+    renderClassLabState(classLabLastState);
+}
+
+function clearClassLab() {
+    if (classLabController) {
+        classLabController.abort();
+        classLabController = null;
+    }
+    classLabSelectedMove = '';
+    window.clearArrow?.('classLab');
+    window.clearArrow?.('classLabReply');
+    const liveFen = getFEN() || '';
+    renderClassLabState({
+        fen: liveFen,
+        status: liveFen ? 'Click Scan for this turn (BETA)' : 'Click Scan to find !! / ! / 🎭 moves (BETA)',
+        candidates: [],
+        sourceLabel: ''
+    });
+}
+
+function syncClassLabForFen(fen) {
+    if (!fen) {
+        classLabCurrentFen = '';
+        classLabSelectedMove = '';
+        if (classLabController) classLabController.abort();
+        classLabController = null;
+        window.clearArrow?.('classLab');
+        window.clearArrow?.('classLabReply');
+        renderClassLabState({ fen: '', status: 'Click Scan to find !! / ! / 🎭 moves (BETA)', candidates: [], sourceLabel: '' });
+        return;
+    }
+    if (fen === classLabCurrentFen) {
+        refreshClassLabCard();
+        return;
+    }
+    classLabCurrentFen = fen;
+    classLabSelectedMove = '';
+    if (classLabController) classLabController.abort();
+    classLabController = null;
+    window.clearArrow?.('classLab');
+    window.clearArrow?.('classLabReply');
+    renderClassLabState({ fen, status: 'Click Scan for this turn (BETA)', candidates: [], sourceLabel: '' });
+}
+
+function fetchMujahiClassLab(fen, cfg, signal) {
+    const baseUrl = getMujahiBaseUrl();
+    return new Promise((resolve, reject) => {
+        if (signal?.aborted) { reject(localEngineAbortError()); return; }
+        if (typeof chrome === 'undefined' || !chrome.runtime?.sendMessage) {
+            reject(new Error('Extension runtime bridge unavailable.'));
+            return;
+        }
+        let settled = false;
+        const onAbort = () => {
+            if (settled) return;
+            settled = true;
+            reject(localEngineAbortError());
+        };
+        signal?.addEventListener('abort', onAbort, { once: true });
+        chrome.runtime.sendMessage({
+            type: 'MUJAHI_CLASS_LAB',
+            baseUrl,
+            fen,
+            depth: cfg.effectiveDepth,
+            maxResults: cfg.maxResults,
+            timeoutMs: 45000,
+            licenseKey: getActiveLicenseKey(),
+            installId: getInstallId()
+        }, (res) => {
+            signal?.removeEventListener('abort', onAbort);
+            if (settled || signal?.aborted) return;
+            settled = true;
+            const lastErr = chrome.runtime.lastError;
+            if (lastErr) { reject(new Error(lastErr.message)); return; }
+            if (!res?.ok) {
+                const err = new Error(res?.error || 'MUJAHI ClassLab failed');
+                err.status = Number(res?.status) || 0;
+                err.code = res?.code || '';
+                reject(err);
+                return;
+            }
+            if (res.payload?.quota) syncQuotaFromMujahi(res.payload.quota);
+            resolve(res.payload);
+        });
+    });
+}
+
+async function runLocalWasmClassLab(fen, cfg, signal) {
+    const effectiveDepth = Math.max(6, Math.min(20, Number(cfg.effectiveDepth) || 15));
+    const shallowDepth = Math.min(4, Math.max(2, effectiveDepth - 6));
+    const oppDepth = Math.min(12, Math.max(7, effectiveDepth - 4));
+    const maxResults = Number.isInteger(cfg.maxResults) ? cfg.maxResults : 4;
+
+    const legalPos = generateLegalMovesFromFen(fen);
+    if (!legalPos || !legalPos.moves.length) {
+        return { candidates: [], effectiveDepth, reason: 'terminal', sourceLabel: 'SF19 Local' };
+    }
+    if (legalPos.moves.length <= 1) {
+        return { candidates: [], effectiveDepth, reason: 'only_move', sourceLabel: 'SF19 Local' };
+    }
+
+    const activeColor = legalPos.activeColor;
+    // Stage 1: Root MultiPV 4 @ effectiveDepth
+    const rootRes = await runLocalWasmMultiPv(fen, {
+        depth: effectiveDepth,
+        multiPv: Math.min(4, legalPos.moves.length),
+        signal
+    });
+    if (rootRes?.terminal) {
+        return { candidates: [], effectiveDepth, reason: 'terminal', sourceLabel: 'SF19 Local' };
+    }
+    const rootLines = (Array.isArray(rootRes?.lines) ? rootRes.lines : [])
+        .filter(l => l && l.move)
+        .sort((a, b) => (a.multipv || 999) - (b.multipv || 999));
+    if (!rootLines.length) {
+        return { candidates: [], effectiveDepth, reason: 'no_score', sourceLabel: 'SF19 Local' };
+    }
+
+    const bestLine = rootLines[0];
+    const bestScore = getMoverScoreFromLocalLine(bestLine, activeColor);
+    if (!bestScore) {
+        return { candidates: [], effectiveDepth, reason: 'no_score', sourceLabel: 'SF19 Local' };
+    }
+
+    const bestWinPct = getClassLabMoverWinPercent(bestScore);
+    const bestEffCp = getClassLabEffectiveCp(bestScore);
+    const rootByMove = new Map(rootLines.map(l => [l.move, l]));
+
+    // Great (!) check (#1 vs #2 root line)
+    let greatCandidate = null;
+    if (rootLines.length >= 2) {
+        const secondLine = rootLines[1];
+        const secondScore = getMoverScoreFromLocalLine(secondLine, activeColor);
+        if (secondScore) {
+            const secondWinPct = getClassLabMoverWinPercent(secondScore);
+            const secondEffCp = getClassLabEffectiveCp(secondScore);
+            const winGap = bestWinPct - secondWinPct;
+            const cpGap = bestEffCp - secondEffCp;
+            const onlyMate = bestScore.type === 'mate' && bestScore.mate > 0 && (secondScore.type !== 'mate' || secondScore.mate <= 0);
+            if (((winGap >= 10.0 && cpGap >= 95) || onlyMate) && (bestScore.type === 'mate' || bestScore.cp >= -75)) {
+                const pv = Array.isArray(bestLine.pv) && bestLine.pv.length ? bestLine.pv.slice(0, 8) : [bestLine.move];
+                greatCandidate = {
+                    move: bestLine.move,
+                    classification: 'great',
+                    badge: '!',
+                    ...formatClassLabScoreFields(bestScore),
+                    moverWinPercent: Math.round(bestWinPct),
+                    winDropPct: 0,
+                    depth: Number(bestLine.depth) || effectiveDepth,
+                    opponentReply: pv[1] || null,
+                    punishMove: '',
+                    trapGainCp: 0,
+                    pv,
+                    reasonText: onlyMate ? 'Only winning move — #2 loses mate' : `Only strong move — #2 drops ${winGap.toFixed(1)}% Win`
+                };
+            }
+        }
+    }
+
+    // Stage 2: Board Sac Scan + Shallow (D4) vs Deep Horizon Check -> Brilliant (!!)
+    const { sacMoves, sacMap } = findBoardSacrificeCandidates(fen, { limit: 14 });
+    const sacTargetMoves = sacMoves.filter(m => !rootByMove.has(m));
+    const shallowByMove = new Map();
+    if (sacMoves.length && effectiveDepth >= 8) {
+        const shallowPool = [bestLine.move, ...sacMoves.filter(m => m !== bestLine.move)].slice(0, 14);
+        const shallowRes = await runLocalWasmMultiPv(fen, {
+            depth: shallowDepth,
+            multiPv: shallowPool.length,
+            searchMoves: shallowPool,
+            signal
+        });
+        for (const l of shallowRes?.lines || []) {
+            if (l?.move) shallowByMove.set(l.move, l);
+        }
+    }
+
+    const verifiedSacLines = [];
+    for (const m of sacMoves) {
+        if (rootByMove.has(m)) verifiedSacLines.push(rootByMove.get(m));
+    }
+    if (sacTargetMoves.length) {
+        const sacRes = await runLocalWasmMultiPv(fen, {
+            depth: effectiveDepth,
+            multiPv: sacTargetMoves.length,
+            searchMoves: sacTargetMoves,
+            signal
+        });
+        for (const l of sacRes?.lines || []) {
+            if (l?.move && sacMap.has(l.move)) verifiedSacLines.push(l);
+        }
+    }
+
+    const brilliantCandidates = [];
+    const trapSacPool = [];
+    const alreadyTrivialWin = bestScore.type === 'cp' && bestScore.cp > 500;
+    const alreadyShortMate = bestScore.type === 'mate' && bestScore.mate > 0 && bestScore.mate <= 3;
+
+    for (const line of verifiedSacLines) {
+        const sacInfo = sacMap.get(line.move);
+        if (!sacInfo) continue;
+        const score = getMoverScoreFromLocalLine(line, activeColor);
+        if (!score) continue;
+
+        const moveWinPct = getClassLabMoverWinPercent(score);
+        const moveEffCp = getClassLabEffectiveCp(score);
+        const winDrop = Math.max(0, bestWinPct - moveWinPct);
+        const pv = Array.isArray(line.pv) && line.pv.length ? line.pv.slice(0, 8) : [line.move];
+        const tradeoff = analyzeSacPvTradeoff(fen, pv, sacInfo);
+
+        const shallowLine = shallowByMove.get(line.move);
+        const shallowScore = shallowLine ? getMoverScoreFromLocalLine(shallowLine, activeColor) : null;
+        const shallowEffCp = shallowScore ? getClassLabEffectiveCp(shallowScore) : moveEffCp;
+        const horizonGainCp = shallowScore ? moveEffCp - shallowEffCp : 0;
+
+        if (winDrop <= 12.0 && (score.type === 'mate' ? score.mate > 0 : score.cp >= -150)) {
+            trapSacPool.push({ move: line.move, line, score, winPct: moveWinPct, winDrop, effCp: moveEffCp, pv, sacInfo });
+        }
+
+        if (alreadyShortMate) continue;
+        if (alreadyTrivialWin && score.type !== 'mate') continue;
+        if (winDrop > 4.5) continue;
+
+        const holdsOrWins = score.type === 'mate'
+            ? score.mate > 0
+            : bestScore.type === 'cp' && bestScore.cp >= 50
+                ? score.cp >= 20
+                : score.cp >= -35;
+        if (!holdsOrWins) continue;
+
+        const realSac = sacInfo.sacPiece !== 'p' || sacInfo.sacPawns >= 2 || tradeoff.regainedPawns >= 1 || score.type === 'mate' || horizonGainCp >= 40;
+        if (!realSac) continue;
+
+        const isHorizonFind = horizonGainCp >= 35 || (shallowScore && shallowScore.type !== 'mate' && score.type === 'mate');
+        if (alreadyTrivialWin && !isHorizonFind) continue;
+
+        const pieceTag = String(sacInfo.sacPiece || '').toUpperCase();
+        const horizonText = isHorizonFind ? ` · D${effectiveDepth} find` : '';
+        const regainText = tradeoff.regainedPawns >= 1 ? ` · wins ${tradeoff.regainedPawns} back` : '';
+        brilliantCandidates.push({
+            move: line.move,
+            classification: 'brilliant',
+            badge: '!!',
+            ...formatClassLabScoreFields(score),
+            moverWinPercent: Math.round(moveWinPct),
+            winDropPct: Number(winDrop.toFixed(1)),
+            depth: Number(line.depth) || effectiveDepth,
+            opponentReply: pv[1] || null,
+            punishMove: '',
+            trapGainCp: 0,
+            sacPawns: sacInfo.sacPawns,
+            sacPiece: sacInfo.sacPiece,
+            pv,
+            reasonText: `Sac ${sacInfo.sacPawns}${pieceTag} · ${winDrop <= 0.6 ? 'Best move' : `-${winDrop.toFixed(1)}% Win`}${regainText}${horizonText}`
+        });
+    }
+
+    // Stage 3: Opponent Refutation & Trap Check -> Tricky (🎭)
+    const trapPoolMap = new Map();
+    for (const line of rootLines.slice(0, 3)) {
+        const score = getMoverScoreFromLocalLine(line, activeColor);
+        if (!score) continue;
+        const winPct = getClassLabMoverWinPercent(score);
+        const winDrop = Math.max(0, bestWinPct - winPct);
+        if (winDrop > 12.0) continue;
+        if (score.type === 'cp' && score.cp < -180) continue;
+        if (score.type === 'mate' && score.mate <= 0) continue;
+        trapPoolMap.set(line.move, {
+            move: line.move,
+            line,
+            score,
+            winPct,
+            winDrop,
+            effCp: getClassLabEffectiveCp(score),
+            pv: Array.isArray(line.pv) && line.pv.length ? line.pv.slice(0, 8) : [line.move],
+            sacInfo: sacMap.get(line.move) || null
+        });
+    }
+    for (const sacEntry of trapSacPool) {
+        if (trapPoolMap.size >= 5) break;
+        if (!trapPoolMap.has(sacEntry.move)) trapPoolMap.set(sacEntry.move, sacEntry);
+    }
+
+    const trickyCandidates = [];
+    for (const cand of trapPoolMap.values()) {
+        if (signal?.aborted) throw localEngineAbortError();
+        const afterFen = applyUciMoveToSacFen(fen, cand.move);
+        if (!afterFen) continue;
+        const afterPos = generateLegalMovesFromFen(afterFen);
+        if (!afterPos || afterPos.moves.length <= 1) continue;
+
+        const oppRes = await runLocalWasmMultiPv(afterFen, {
+            depth: oppDepth,
+            multiPv: Math.min(3, afterPos.moves.length),
+            signal
+        });
+        if (!oppRes || oppRes.terminal) continue;
+        const oppLines = (Array.isArray(oppRes.lines) ? oppRes.lines : [])
+            .filter(l => l && l.move)
+            .sort((a, b) => (a.multipv || 999) - (b.multipv || 999));
+        if (!oppLines.length) continue;
+
+        const oppBestLine = oppLines[0];
+        const oppBestEval = evaluateClassLabOppLineForMover(oppBestLine, activeColor);
+        if (!oppBestEval) continue;
+
+        let narrowGapWin = 0;
+        let narrowGapCp = 0;
+        let narrowAltMove = null;
+        let narrowAltPunish = '';
+        if (oppLines.length >= 2) {
+            const oppSecondEval = evaluateClassLabOppLineForMover(oppLines[1], activeColor);
+            if (oppSecondEval) {
+                narrowGapWin = oppSecondEval.winPct - oppBestEval.winPct;
+                narrowGapCp = oppSecondEval.effCp - oppBestEval.effCp;
+                narrowAltMove = oppLines[1].move;
+                narrowAltPunish = oppLines[1].pv?.[1] || '';
+            }
+        }
+
+        const greedyCap = findGreedyOpponentCaptureForSac(afterFen, cand.sacInfo);
+        let naturalMove = greedyCap?.uci || null;
+        if (!naturalMove || naturalMove === oppBestLine.move) {
+            const d3Res = await runLocalWasmMultiPv(afterFen, { depth: 3, multiPv: 1, signal });
+            const d3Move = d3Res?.lines?.[0]?.move || d3Res?.bestmove || null;
+            if (d3Move && d3Move !== oppBestLine.move) naturalMove = d3Move;
+        }
+
+        let trapOppMove = null;
+        let trapSwingCp = 0;
+        let trapSwingWin = 0;
+        let punishMove = '';
+        if (naturalMove && naturalMove !== oppBestLine.move) {
+            let naturalLine = oppLines.find(l => l.move === naturalMove) || null;
+            if (!naturalLine) {
+                const verifyRes = await runLocalWasmMultiPv(afterFen, {
+                    depth: Math.min(10, oppDepth),
+                    multiPv: 1,
+                    searchMoves: [naturalMove],
+                    signal
+                });
+                naturalLine = verifyRes?.lines?.[0] || null;
+            }
+            const natEval = naturalLine ? evaluateClassLabOppLineForMover(naturalLine, activeColor) : null;
+            if (natEval) {
+                const swingCp = natEval.effCp - oppBestEval.effCp;
+                const swingWin = natEval.winPct - oppBestEval.winPct;
+                if (swingCp >= 100 && swingWin >= 9.0 && natEval.effCp >= 40) {
+                    trapOppMove = naturalMove;
+                    trapSwingCp = Math.round(swingCp);
+                    trapSwingWin = Number(swingWin.toFixed(1));
+                    punishMove = naturalLine.pv?.[1] || '';
+                }
+            }
+        }
+
+        const hasNarrowTrap = narrowGapWin >= 12.0 && narrowGapCp >= 120;
+        if (!trapOppMove && !hasNarrowTrap) continue;
+
+        const chosenOppArrow = trapOppMove || oppBestLine.move;
+        const chosenSwingCp = trapOppMove ? trapSwingCp : Math.round(narrowGapCp);
+        const oppSan = getSanForUciOnFen(afterFen, chosenOppArrow);
+        let punishSan = '';
+        if (trapOppMove && punishMove) {
+            const afterOppFen = applyUciMoveToSacFen(afterFen, trapOppMove);
+            if (afterOppFen) punishSan = getSanForUciOnFen(afterOppFen, punishMove);
+        }
+        const reasonText = trapOppMove
+            ? `Trap: if ${oppSan}${punishSan ? ` → ${punishSan}` : ''} (+${(trapSwingCp / 100).toFixed(2)})`
+            : `Narrow defense: only ${getSanForUciOnFen(afterFen, oppBestLine.move)} holds (${narrowGapWin.toFixed(0)}% trap vs ${narrowAltMove ? getSanForUciOnFen(afterFen, narrowAltMove) : 'alt'})`;
+
+        trickyCandidates.push({
+            move: cand.move,
+            classification: 'tricky',
+            badge: '🎭',
+            ...formatClassLabScoreFields(cand.score),
+            moverWinPercent: Math.round(cand.winPct),
+            winDropPct: Number(cand.winDrop.toFixed(1)),
+            depth: Number(cand.line.depth) || effectiveDepth,
+            opponentReply: chosenOppArrow,
+            punishMove: trapOppMove ? punishMove : narrowAltPunish,
+            trapGainCp: chosenSwingCp,
+            trapSwingWin: trapOppMove ? trapSwingWin : Number(narrowGapWin.toFixed(1)),
+            pv: cand.pv,
+            reasonText
+        });
+    }
+
+    // Stage 4: Merge, Deduplicate & Rank (Brilliant > Great > Tricky)
+    const mergedByMove = new Map();
+    const tierPriority = { brilliant: 3, great: 2, tricky: 1 };
+    const upsert = item => {
+        const existing = mergedByMove.get(item.move);
+        if (!existing) { mergedByMove.set(item.move, item); return; }
+        const existingTier = tierPriority[existing.classification] || 0;
+        const incomingTier = tierPriority[item.classification] || 0;
+        if (incomingTier > existingTier) {
+            mergedByMove.set(item.move, {
+                ...item,
+                trapGainCp: Math.max(item.trapGainCp || 0, existing.trapGainCp || 0),
+                punishMove: item.punishMove || existing.punishMove || '',
+                reasonText: existing.classification === 'tricky' && item.classification === 'brilliant'
+                    ? `${item.reasonText} · ${existing.reasonText}`
+                    : item.reasonText
+            });
+        } else if (existing.classification === 'great' && item.classification === 'tricky') {
+            existing.trapGainCp = Math.max(existing.trapGainCp || 0, item.trapGainCp || 0);
+            existing.opponentReply = item.opponentReply || existing.opponentReply;
+            existing.punishMove = item.punishMove || existing.punishMove || '';
+            existing.reasonText = `${existing.reasonText} · ${item.reasonText}`;
+        }
+    };
+    for (const b of brilliantCandidates) upsert(b);
+    if (greatCandidate) upsert(greatCandidate);
+    for (const t of trickyCandidates) upsert(t);
+
+    const finalList = [...mergedByMove.values()].sort((a, b) => {
+        const pa = tierPriority[a.classification] || 0;
+        const pb = tierPriority[b.classification] || 0;
+        if (pa !== pb) return pb - pa;
+        if (a.winDropPct !== b.winDropPct) return a.winDropPct - b.winDropPct;
+        if ((b.trapGainCp || 0) !== (a.trapGainCp || 0)) return (b.trapGainCp || 0) - (a.trapGainCp || 0);
+        return (b.moverWinPercent || 0) - (a.moverWinPercent || 0);
+    });
+
+    const candidates = enrichClassLabCandidatesWithSan(fen, finalList.slice(0, maxResults));
+    let reason = 'ok';
+    if (!candidates.length) {
+        reason = (alreadyTrivialWin || alreadyShortMate) ? 'already_crushing' : 'no_classification_match';
+    }
+    return { candidates, effectiveDepth, reason, sourceLabel: 'SF19 Local' };
+}
+
+async function runLocalWasmClassLabWithRetry(fen, cfg, signal) {
+    if (localEngineFailure) {
+        resetLocalEngineRuntime({ terminate: true, error: localEngineAbortError() });
+    }
+    const prevSuppress = localEngineSuppressModal;
+    localEngineSuppressModal = true;
+    try {
+        return await runLocalWasmClassLab(fen, cfg, signal);
+    } finally {
+        localEngineSuppressModal = prevSuppress;
+    }
+}
+
+async function findClassLab() {
+    if (isAccessBlocked()) { refreshClassLabCard(); return; }
+    const cfg = getClassLabConfig();
+    if (!cfg.enabled) { refreshClassLabCard(); return; }
+    const fen = getFEN();
+    if (!fen) {
+        renderClassLabState({ fen: '', status: 'Open a live board first', candidates: [], sourceLabel: '' });
+        return;
+    }
+
+    classLabCurrentFen = fen;
+    classLabSelectedMove = '';
+    window.clearArrow?.('classLab');
+    window.clearArrow?.('classLabReply');
+
+    const provider = getEngineProvider();
+    const cacheKey = `${provider}|${fen}|${cfg.effectiveDepth}|${cfg.maxResults}`;
+    const cached = classLabCache.get(cacheKey);
+    if (cached) {
+        renderClassLabState({ fen, ...cached });
+        return;
+    }
+
+    if (classLabController) classLabController.abort();
+    const controller = new AbortController();
+    classLabController = controller;
+    renderClassLabState({
+        fen,
+        loading: true,
+        effectiveDepth: cfg.effectiveDepth,
+        status: `Scanning D${cfg.effectiveDepth} (BETA)…`,
+        candidates: [],
+        sourceLabel: ''
+    });
+
+    try {
+        let result = null;
+        if (provider === 'mujahi') {
+            try {
+                const payload = await fetchMujahiClassLab(fen, cfg, controller.signal);
+                result = {
+                    candidates: enrichClassLabCandidatesWithSan(fen, payload?.candidates),
+                    effectiveDepth: Number(payload?.effectiveDepth) || cfg.effectiveDepth,
+                    reason: payload?.reason || 'ok',
+                    sourceLabel: 'MUJAHI SF19'
+                };
+            } catch (apiErr) {
+                if (apiErr?.name === 'AbortError' || controller.signal.aborted) return;
+                if (['LICENSE_KEY_REQUIRED', 'INVALID_KEY', 'MOVES_EXHAUSTED', 'ACCESS_DISABLED'].includes(apiErr?.code)) {
+                    handleMujahiError(apiErr);
+                    throw apiErr;
+                }
+                result = await runLocalWasmClassLabWithRetry(fen, cfg, controller.signal);
+            }
+        } else {
+            try {
+                result = await runLocalWasmClassLabWithRetry(fen, cfg, controller.signal);
+            } catch (wasmErr) {
+                if (wasmErr?.name === 'AbortError' || controller.signal.aborted) return;
+                if (provider !== 'wasm') {
+                    const payload = await fetchMujahiClassLab(fen, cfg, controller.signal);
+                    result = {
+                        candidates: enrichClassLabCandidatesWithSan(fen, payload?.candidates),
+                        effectiveDepth: Number(payload?.effectiveDepth) || cfg.effectiveDepth,
+                        reason: payload?.reason || 'ok',
+                        sourceLabel: 'MUJAHI SF19'
+                    };
+                } else {
+                    throw wasmErr;
+                }
+            }
+        }
+
+        if (controller.signal.aborted || getFEN() !== fen) return;
+        const depthShown = result.effectiveDepth || cfg.effectiveDepth;
+        const nextState = result.candidates.length
+            ? { fen, loading: false, effectiveDepth: depthShown, candidates: result.candidates, status: '', sourceLabel: result.sourceLabel }
+            : { fen, loading: false, effectiveDepth: depthShown, candidates: [], status: classLabReasonMessage(result.reason, depthShown), sourceLabel: result.sourceLabel };
+
+        setBoundedCache(classLabCache, cacheKey, nextState, 120);
+        renderClassLabState(nextState);
+    } catch (err) {
+        if (err?.name === 'AbortError' || controller.signal.aborted) return;
+        if (getFEN() === fen) {
+            renderClassLabState({
+                fen,
+                loading: false,
+                effectiveDepth: cfg.effectiveDepth,
+                candidates: [],
+                status: err?.message || 'Scan failed — try again',
+                sourceLabel: ''
+            });
+        }
+    } finally {
+        if (classLabController === controller) classLabController = null;
+    }
+}
+
 async function fetchEngineBestMove(fen, depth, signal = null) {
     if (isAccessBlocked()) return false;
     const provider = getEngineProvider();
@@ -4786,9 +5605,11 @@ async function checkTurnAndPlay() {
         if (softMistakesController) softMistakesController.abort();
         if (sacFinderController) sacFinderController.abort();
         if (moveLabController) moveLabController.abort();
+        if (classLabController) classLabController.abort();
         softMistakesController = null;
         sacFinderController = null;
         moveLabController = null;
+        classLabController = null;
         mujahiProvider?.cancelAll();
         lastObservedFen = '';
         activeAnalysisFen = '';
@@ -4797,6 +5618,7 @@ async function checkTurnAndPlay() {
         refreshSoftMistakesCard();
         refreshSacFinderCard();
         refreshMoveLabCard();
+        refreshClassLabCard();
         return;
     }
     checkForGameEnd();
@@ -4806,6 +5628,7 @@ async function checkTurnAndPlay() {
     syncSoftMistakesForFen(fen);
     syncSacFinderForFen(fen);
     syncMoveLabForFen(fen);
+    syncClassLabForFen(fen);
 
     // Always read the current FEN, even while older requests are still running.
     if (fen !== lastObservedFen) {
@@ -4955,9 +5778,11 @@ function onVisibilityChange() {
         if (softMistakesController) softMistakesController.abort();
         if (sacFinderController) sacFinderController.abort();
         if (moveLabController) moveLabController.abort();
+        if (classLabController) classLabController.abort();
         softMistakesController = null;
         sacFinderController = null;
         moveLabController = null;
+        classLabController = null;
         mujahiProvider?.cancelAll();
         analysisGeneration++;
         activeAnalysisFen = '';
@@ -5010,6 +5835,9 @@ window.chessHelperEngine = {
     analyzeMoveLab: analyzeMoveLab,
     clearMoveLab: clearMoveLab,
     refreshMoveLabCard: refreshMoveLabCard,
+    findClassLab: findClassLab,
+    clearClassLab: clearClassLab,
+    refreshClassLabCard: refreshClassLabCard,
     reviewSuperModeSession: reviewSuperModeSession,
     getSuperModeSession: () => superModeSession.slice()
 };
