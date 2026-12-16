@@ -335,10 +335,74 @@ function validateSacrificesBody(config) {
   };
 }
 
+const ALLOWED_MOVE_LAB_FIELDS = new Set([
+  'fen',
+  'move',
+  'depth',
+  'timeoutMs',
+]);
+
+function validateMoveLabBody(config) {
+  return (req, res, next) => {
+    try {
+      const body = req.body;
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        throw new ValidationError('Request body must be a JSON object.', 'INVALID_BODY');
+      }
+
+      for (const key of Object.keys(body)) {
+        if (!ALLOWED_MOVE_LAB_FIELDS.has(key)) {
+          throw new ValidationError(
+            `Unsupported parameter "${key}". Allowed parameters: fen, move, depth, timeoutMs.`,
+            'UNSUPPORTED_PARAMETER'
+          );
+        }
+      }
+
+      const fenResult = validateFen(body.fen);
+      if (!fenResult.valid) {
+        throw new ValidationError(fenResult.error, 'INVALID_FEN');
+      }
+
+      const rawMove = typeof body.move === 'string' ? body.move.trim().toLowerCase() : '';
+      if (!/^[a-h][1-8][a-h][1-8][qrbn]?$/.test(rawMove)) {
+        throw new ValidationError(
+          '"move" must be a valid UCI move (e.g. e2e4, g1f3, e7e8q).',
+          'INVALID_MOVE'
+        );
+      }
+
+      const maxDepth = config.engine.maxDepth;
+      const defaultDepth = config.engine.defaultDepth;
+      const depth = body.depth === undefined ? defaultDepth : Number(body.depth);
+      if (!Number.isInteger(depth) || depth < 1 || depth > maxDepth) {
+        throw new ValidationError(
+          `"depth" must be an integer between 1 and ${maxDepth}.`,
+          'INVALID_DEPTH'
+        );
+      }
+
+      const timeoutMs = parseTimeoutMs(body.timeoutMs, config);
+
+      req.validatedMoveLab = {
+        fen: fenResult.fen,
+        sideToMove: fenResult.sideToMove,
+        move: rawMove,
+        depth,
+        timeoutMs,
+      };
+      next();
+    } catch (err) {
+      next(err);
+    }
+  };
+}
+
 module.exports = {
   ValidationError,
   validateAnalyzeBody,
   validateAnalyzeQuery,
   validateSoftMistakesBody,
   validateSacrificesBody,
+  validateMoveLabBody,
 };

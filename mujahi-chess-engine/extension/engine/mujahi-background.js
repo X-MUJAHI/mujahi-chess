@@ -135,6 +135,37 @@ async function analyzeSacFinder({ baseUrl, fen, mode, maxDropCp, minAdvantageCp,
   return payload;
 }
 
+async function analyzeMoveLab({ baseUrl, fen, move, depth, timeoutMs, licenseKey, installId, signal }) {
+  const url = `${normalizeBaseUrl(baseUrl)}/v1/analyze/move`;
+  const headers = {
+    'Content-Type': 'application/json',
+    Accept: 'application/json',
+  };
+  if (typeof licenseKey === 'string' && licenseKey.trim()) {
+    headers['X-License-Key'] = licenseKey.trim().toUpperCase();
+  }
+  if (typeof installId === 'string' && installId.trim()) {
+    headers['X-Install-Id'] = installId.trim();
+  }
+  const res = await fetch(url, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      fen,
+      move,
+      ...(Number.isInteger(depth) ? { depth } : {}),
+      ...(timeoutMs ? { timeoutMs } : {}),
+    }),
+    signal,
+  });
+
+  const payload = await res.json().catch(() => null);
+  if (!res.ok) {
+    throw buildApiError(res.status, payload, 'MUJAHI MoveLab');
+  }
+  return payload;
+}
+
 async function analyzeStream({ baseUrl, fen, depths, timeoutMs, clientSessionId, licenseKey, installId, signal, onEvent }) {
   const sessionId = clientSessionId || getSessionId();
   const url = `${normalizeBaseUrl(baseUrl)}/v1/analyze/stream`;
@@ -661,6 +692,31 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         sendResponse({
           ok: false,
           error: err?.message || 'MUJAHI sac finder request failed',
+          status: err?.status || 0,
+          code: err?.code || '',
+          extensionId: chrome.runtime?.id || '',
+        })
+      );
+    return true;
+  }
+
+  if (msg.type === 'MUJAHI_MOVE_LAB') {
+    const controller = new AbortController();
+    analyzeMoveLab({
+      baseUrl: msg.baseUrl,
+      fen: msg.fen,
+      move: msg.move,
+      depth: Number.isInteger(msg.depth) ? msg.depth : undefined,
+      timeoutMs: msg.timeoutMs,
+      licenseKey: msg.licenseKey,
+      installId: msg.installId,
+      signal: controller.signal,
+    })
+      .then((payload) => sendResponse({ ok: true, payload }))
+      .catch((err) =>
+        sendResponse({
+          ok: false,
+          error: err?.message || 'MUJAHI MoveLab request failed',
           status: err?.status || 0,
           code: err?.code || '',
           extensionId: chrome.runtime?.id || '',

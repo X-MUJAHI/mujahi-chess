@@ -6,10 +6,12 @@ const {
   validateAnalyzeQuery,
   validateSoftMistakesBody,
   validateSacrificesBody,
+  validateMoveLabBody,
 } = require('../middleware/validation');
 const { createLicenseMiddleware } = require('../middleware/license-auth');
 const { runSoftMistakeScan } = require('../utils/soft-mistakes');
 const { runSacFinderScan } = require('../utils/sacrifices');
+const { runMoveLabAnalysis } = require('../utils/move-lab');
 
 function formatSseEvent(event, data) {
   return `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
@@ -308,6 +310,71 @@ function createAnalyzeRouter(engineManager, requestQueue, config, licenseAuth = 
           maxResults,
           trapCheck,
           ...scan,
+          ...(req.engineAuth ? { quota: req.engineAuth } : {}),
+        });
+      } catch (err) {
+        if (!res.writableEnded && !abortController.signal.aborted) {
+          next(err);
+        }
+      } finally {
+        res.off('close', onClose);
+      }
+    }
+  );
+
+  // On-demand single-move analysis (MoveLab) using searchmoves at user-selected depth
+  router.post(
+    '/move',
+    validateMoveLabBody(config),
+    requireEngineLicense('move-lab'),
+    async (req, res, next) => {
+      const abortController = new AbortController();
+      const onClose = () => {
+        if (!res.writableEnded) {
+          abortController.abort();
+        }
+      };
+      res.on('close', onClose);
+
+      try {
+        const { fen, sideToMove, move, depth, timeoutMs } = req.validatedMoveLab;
+        const maxAllowed = req.engineAuth?.maxAllowedDepth || config.engine.maxDepth;
+        const targetDepth = Math.min(depth, config.engine.maxDepth, maxAllowed);
+
+        const result = await requestQueue.enqueueTask({
+          timeoutMs,
+          signal: abortController.signal,
+          task: ({ engineManager: em, timeoutMs: effectiveTimeout }) =>
+            runMoveLabAnalysis({
+              fen,
+              sideToMove,
+              move,
+              depth: targetDepth,
+              runMultiPv: ({ fen: targetFen, sideToMove: targetSide, targetDepth: d, multiPv, searchMoves }) =>
+                em.analyzeMultiPv({
+                  fen: targetFen || fen,
+                  sideToMove: targetSide || sideToMove,
+                  targetDepth: d,
+                  multiPv,
+                  searchMoves,
+                  timeoutMs: effectiveTimeout,
+                  signal: abortController.signal,
+                }),
+            }),
+        });
+
+        if (res.writableEnded || abortController.signal.aborted) return;
+
+        const status = engineManager.getStatus();
+        res.json({
+          success: true,
+          engine: config.pinnedStockfish.brandName,
+          version: status.version,
+          tag: status.pinnedTag,
+          fen,
+          sideToMove,
+          requestedDepth: depth,
+          ...result,
           ...(req.engineAuth ? { quota: req.engineAuth } : {}),
         });
       } catch (err) {

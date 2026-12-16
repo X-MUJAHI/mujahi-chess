@@ -170,6 +170,10 @@ let sacFinderController = null;
 let sacFinderCurrentFen = '';
 let sacFinderSelectedMove = '';
 let sacFinderLastState = { fen: '', status: 'Click Find to scan sacrifice moves', candidates: [], sourceLabel: '' };
+const moveLabCache = new Map();
+let moveLabController = null;
+let moveLabCurrentFen = '';
+let moveLabLastState = { fen: '', status: 'Enter a move (e.g. Nf3, exd5, O-O, g1f3)', result: null, sourceLabel: '' };
 function setBoundedCache(cache, key, value, limit = 300) { cache.delete(key); cache.set(key, value); if (cache.size > limit) cache.delete(cache.keys().next().value); }
 
 // --- LOCAL STOCKFISH 19 WASM BRIDGE ---
@@ -775,7 +779,7 @@ function runLocalWasmMultiPv(fen, { depth = 7, multiPv = 24, searchMoves = null,
         const job = {
             isMultiPv: true,
             fen,
-            maxDepth: Math.max(1, Math.min(18, Number.parseInt(depth, 10) || 7)),
+            maxDepth: Math.max(1, Math.min(20, Number.parseInt(depth, 10) || 7)),
             multiPv: clampedMultiPv,
             searchMoves: safeMoves,
             multiPvByDepth: new Map(),
@@ -868,6 +872,8 @@ function clearFenCache() {
     sacFinderCache.clear();
     sacFinderSelectedMove = '';
     sacFinderLastState = { fen: '', status: 'Click Find to scan sacrifice moves', candidates: [], sourceLabel: '' };
+    moveLabCache.clear();
+    moveLabLastState = { fen: '', status: 'Enter a move (e.g. Nf3, exd5, O-O, g1f3)', result: null, sourceLabel: '' };
     trackedCastling = null;
     trackedCastlingBoard = null;
     log("FEN cache cleared");
@@ -3038,6 +3044,647 @@ async function findSacFinder() {
     }
 }
 
+// --- MOVELAB (ON-DEMAND SINGLE-MOVE ANALYZER) ---
+function getMoveLabConfig() {
+    const cfg = window.chessHelper || {};
+    const rawD15 = cfg.arrows?.d15?.depth ?? localStorage.getItem('ch_depth_d15');
+    const parsedDepth = Number.parseInt(rawD15, 10);
+    const depth = Math.max(1, Math.min(20, Number.isFinite(parsedDepth) ? parsedDepth : 15));
+    return {
+        enabled: cfg.masterToggle !== false && !!cfg.superModeEnabled && !!cfg.superModeFeatures?.moveLab,
+        depth
+    };
+}
+
+function formatMoveLabEvalLabel({ whiteCp = null, whiteMate = null } = {}) {
+    if (whiteMate !== null && whiteMate !== undefined && Number.isFinite(Number(whiteMate))) {
+        const m = Number(whiteMate);
+        if (m > 0) return `+M${m}`;
+        if (m < 0) return `-M${Math.abs(m)}`;
+        return '0.00';
+    }
+    if (whiteCp === null || whiteCp === undefined || !Number.isFinite(Number(whiteCp))) return '—';
+    const pawns = Number(whiteCp) / 100;
+    const rounded = Math.abs(pawns) < 0.005 ? 0 : pawns;
+    return `${rounded >= 0 ? '+' : '-'}${Math.abs(rounded).toFixed(2)}`;
+}
+
+function buildSanForLegalMove(board, activeColor, move, allMoves) {
+    const enemyColor = activeColor === 'w' ? 'b' : 'w';
+    const givesCheck = isKingInCheckOnBoard(move.afterBoard, enemyColor);
+    const toSq = indexToSquare(move.toIdx);
+    const fromSq = indexToSquare(move.fromIdx);
+    const fromFile = fromSq[0];
+    const fromRank = fromSq[1];
+    const isCapture = move.capturedValue > 0 || (board[move.toIdx] && board[move.toIdx].color === enemyColor);
+
+    let base = '';
+    if (move.movedPiece.type === 'k' && Math.abs((move.fromIdx % 8) - (move.toIdx % 8)) === 2) {
+        base = (move.toIdx % 8) === 6 ? 'O-O' : 'O-O-O';
+    } else if (move.movedPiece.type === 'p') {
+        const promoSuffix = move.promo ? `=${move.promo.toUpperCase()}` : '';
+        base = isCapture ? `${fromFile}x${toSq}${promoSuffix}` : `${toSq}${promoSuffix}`;
+    } else {
+        const letter = move.movedPiece.type.toUpperCase();
+        const others = (allMoves || []).filter(m =>
+            m !== move &&
+            m.movedPiece.type === move.movedPiece.type &&
+            m.toIdx === move.toIdx
+        );
+        let disambig = '';
+        if (others.length) {
+            const sameFile = others.some(m => (m.fromIdx % 8) === (move.fromIdx % 8));
+            const sameRank = others.some(m => Math.floor(m.fromIdx / 8) === Math.floor(move.fromIdx / 8));
+            if (!sameFile) disambig = fromFile;
+            else if (!sameRank) disambig = fromRank;
+            else disambig = `${fromFile}${fromRank}`;
+        }
+        base = `${letter}${disambig}${isCapture ? 'x' : ''}${toSq}`;
+    }
+
+    return `${base}${givesCheck ? '+' : ''}`;
+}
+
+function normalizeSanMatchToken(text, { stripCaptures = false } = {}) {
+    let s = String(text || '').trim().replace(/\s+/g, '');
+    s = s.replace(/[+#!?]+$/g, '');
+    s = s.replace(/0-0-0/g, 'O-O-O').replace(/0-0/g, 'O-O');
+    if (stripCaptures) s = s.replace(/x/gi, '');
+    return s;
+}
+
+function resolveMoveLabInput(fen, rawInput) {
+    const trimmed = String(rawInput || '').trim();
+    if (!trimmed) return { ok: false, error: 'Enter a move first (e.g. Nf3 or g1f3).' };
+
+    const pos = generateLegalMovesFromFen(fen);
+    if (!pos) return { ok: false, error: 'Could not read board position.' };
+    if (!pos.moves.length) return { ok: false, error: 'No legal moves in this position.' };
+
+    const withSan = pos.moves.map(m => ({
+        move: m,
+        uci: m.uci,
+        san: buildSanForLegalMove(pos.board, pos.activeColor, m, pos.moves)
+    }));
+
+    // 1. Direct UCI match (accepts e2-e4, g1f3, e7e8=q, e7e8q)
+    const uciCandidate = trimmed.toLowerCase().replace(/[\s\-=+#!?]/g, '');
+    if (/^[a-h][1-8][a-h][1-8][qrbn]?$/.test(uciCandidate)) {
+        const uciMatch = withSan.find(entry => entry.uci === uciCandidate);
+        if (uciMatch) return { ok: true, uci: uciMatch.uci, san: uciMatch.san, afterFen: applyUciMoveToSacFen(fen, uciMatch.uci) };
+    }
+
+    // 2. Exact case-sensitive SAN match (with and without 'x')
+    const sanExact = normalizeSanMatchToken(trimmed, { stripCaptures: false });
+    const sanNoCap = normalizeSanMatchToken(trimmed, { stripCaptures: true });
+
+    const exactMatches = withSan.filter(entry => normalizeSanMatchToken(entry.san) === sanExact);
+    if (exactMatches.length === 1) {
+        return { ok: true, uci: exactMatches[0].uci, san: exactMatches[0].san, afterFen: applyUciMoveToSacFen(fen, exactMatches[0].uci) };
+    }
+
+    const noCapExactMatches = withSan.filter(entry => normalizeSanMatchToken(entry.san, { stripCaptures: true }) === sanNoCap);
+    if (noCapExactMatches.length === 1) {
+        return { ok: true, uci: noCapExactMatches[0].uci, san: noCapExactMatches[0].san, afterFen: applyUciMoveToSacFen(fen, noCapExactMatches[0].uci) };
+    }
+
+    // 3. Case-insensitive SAN match (handles nf3, o-o, exd5, qh5)
+    const lowerSanExact = sanExact.toLowerCase();
+    const lowerSanNoCap = sanNoCap.toLowerCase();
+    const ciMatches = withSan.filter(entry => {
+        const a = normalizeSanMatchToken(entry.san).toLowerCase();
+        const b = normalizeSanMatchToken(entry.san, { stripCaptures: true }).toLowerCase();
+        return a === lowerSanExact || b === lowerSanNoCap;
+    });
+    if (ciMatches.length === 1) {
+        return { ok: true, uci: ciMatches[0].uci, san: ciMatches[0].san, afterFen: applyUciMoveToSacFen(fen, ciMatches[0].uci) };
+    }
+    if (ciMatches.length > 1) {
+        const suggestions = ciMatches.slice(0, 3).map(e => e.san.replace(/[+]+$/, '')).join(' or ');
+        return { ok: false, error: `Ambiguous move — try ${suggestions}` };
+    }
+
+    return { ok: false, error: `Illegal or unknown move "${trimmed}"` };
+}
+
+function getSanForUciOnFen(fen, uci) {
+    if (!fen || !uci) return fmtMoveArrow(uci);
+    const pos = generateLegalMovesFromFen(fen);
+    if (!pos) return fmtMoveArrow(uci);
+    const found = pos.moves.find(m => m.uci === uci);
+    return found ? buildSanForLegalMove(pos.board, pos.activeColor, found, pos.moves) : fmtMoveArrow(uci);
+}
+
+function renderMoveLabState(state = moveLabLastState) {
+    moveLabLastState = state;
+    const uiGet = id => window.chessHelperUi?.getEl?.(id) || null;
+    const card = uiGet('ch-move-lab-card');
+    const resultEl = uiGet('ch-move-lab-result');
+    const depthEl = uiGet('ch-move-lab-depth-label');
+    const runBtn = uiGet('ch-btn-move-lab-run');
+    const clearBtn = uiGet('ch-btn-clear-move-lab');
+
+    const dock = uiGet('ch-move-lab-dock');
+    const dockResultEl = uiGet('ch-dock-move-lab-result');
+    const dockRangeEl = uiGet('ch-dock-move-lab-range');
+    const dockRunBtn = uiGet('ch-dock-move-lab-run');
+    const dockClearBtn = uiGet('ch-dock-clear-move-lab');
+    if (!card && !dock) return;
+
+    if (isAccessBlocked()) {
+        if (card) card.style.display = 'none';
+        if (dock) dock.style.display = 'none';
+        return;
+    }
+
+    const cfg = getMoveLabConfig();
+    const res = state.result || null;
+
+    if (window.chessHelperStreamerState) {
+        window.chessHelperStreamerState.moveLab = cfg.enabled ? {
+            status: state.status || '',
+            loading: Boolean(state.loading),
+            depth: res?.depth || cfg.depth,
+            move: res?.move || '',
+            san: res?.san || '',
+            opponentReply: res?.opponentReply || '',
+            replySan: res?.replySan || '',
+            evalLabel: res?.evalLabel || '',
+        } : null;
+        window.syncStreamerCompanion?.();
+    }
+
+    if (!cfg.enabled) {
+        if (card) card.style.display = 'none';
+        if (dock) dock.style.display = 'none';
+        return;
+    }
+
+    if (card) card.style.display = 'block';
+    if (dock) dock.style.display = window.chessHelper?.streamerProof ? 'none' : 'block';
+
+    const shownDepth = res?.depth || cfg.depth;
+    if (depthEl) {
+        depthEl.textContent = state.sourceLabel ? `D${shownDepth} · ${state.sourceLabel}` : `D${shownDepth}`;
+    }
+    if (dockRangeEl) {
+        dockRangeEl.textContent = state.sourceLabel ? `MOVELAB · D${shownDepth} · ${state.sourceLabel}` : `MOVELAB · D${shownDepth}`;
+    }
+
+    if (runBtn) {
+        runBtn.disabled = Boolean(state.loading);
+        runBtn.textContent = state.loading ? '…' : 'Go';
+    }
+    if (dockRunBtn) {
+        dockRunBtn.disabled = Boolean(state.loading);
+        dockRunBtn.textContent = state.loading ? '…' : 'Go';
+    }
+
+    const hasOutput = Boolean(res || state.isError || (state.status && !/^Enter /i.test(state.status) && !state.loading));
+    if (clearBtn) clearBtn.style.display = hasOutput ? 'inline-block' : 'none';
+    if (dockClearBtn) dockClearBtn.style.display = hasOutput ? 'inline-block' : 'none';
+
+    if (res && res.move) {
+        window.drawArrow?.('moveLab', res.move);
+        if (res.opponentReply) window.drawArrow?.('moveLabReply', res.opponentReply);
+        else window.clearArrow?.('moveLabReply');
+    }
+
+    const buildOutputNodes = () => {
+        const nodes = [];
+        if (res && res.found) {
+            const evalPill = document.createElement('span');
+            const myColor = getMyColor();
+            let toneClass = '';
+            if (res.mate !== null && res.mate !== undefined && Number.isFinite(Number(res.mate))) {
+                const m = Number(res.mate);
+                const goodForMe = myColor === 'w' ? m > 0 : m < 0;
+                if (m !== 0) toneClass = goodForMe ? 'is-positive' : 'is-negative';
+            } else if (Number.isFinite(Number(res.evalCp))) {
+                const cpForMe = myColor === 'w' ? Number(res.evalCp) : -Number(res.evalCp);
+                if (cpForMe >= 25) toneClass = 'is-positive';
+                else if (cpForMe <= -25) toneClass = 'is-negative';
+            }
+            evalPill.className = `ch-move-lab-eval-pill${toneClass ? ` ${toneClass}` : ''}`;
+            const winPart = Number.isFinite(Number(res.moverWinPercent)) ? ` · ${res.moverWinPercent}%` : '';
+            evalPill.textContent = `${res.san || fmtMoveArrow(res.move)} ${res.evalLabel}${winPart}`;
+            const pvText = Array.isArray(res.pv) && res.pv.length ? ` · PV: ${res.pv.slice(0, 6).map(fmtMoveArrow).join(' ')}` : '';
+            evalPill.title = `Depth ${res.depth || cfg.depth} · Eval ${res.evalLabel}${winPart}${pvText}`;
+            nodes.push(evalPill);
+
+            if (res.opponentReply) {
+                const replyPill = document.createElement('span');
+                replyPill.className = 'ch-move-lab-reply-pill';
+                replyPill.textContent = `vs ${res.replySan || fmtMoveArrow(res.opponentReply)}`;
+                replyPill.title = `Best opponent reply: ${res.replySan || res.opponentReply} (${fmtMoveArrow(res.opponentReply)})`;
+                nodes.push(replyPill);
+            } else if (res.afterMateText) {
+                const replyPill = document.createElement('span');
+                replyPill.className = 'ch-move-lab-reply-pill';
+                replyPill.textContent = res.afterMateText;
+                nodes.push(replyPill);
+            }
+            return nodes;
+        }
+        if (state.status) {
+            const msg = document.createElement('span');
+            msg.className = state.isError ? 'ch-move-lab-error' : 'ch-soft-mistakes-status';
+            msg.textContent = state.status;
+            nodes.push(msg);
+        }
+        return nodes;
+    };
+
+    if (resultEl) {
+        resultEl.replaceChildren();
+        const nodes = buildOutputNodes();
+        if (nodes.length) {
+            for (const n of nodes) resultEl.appendChild(n);
+        } else {
+            const msg = document.createElement('span');
+            msg.className = 'ch-soft-mistakes-status';
+            msg.textContent = 'Enter a move (e.g. Nf3, exd5, O-O, g1f3)';
+            resultEl.appendChild(msg);
+        }
+    }
+
+    if (dockResultEl) {
+        dockResultEl.replaceChildren();
+        const isIdlePrompt = !res && !state.loading && !state.isError && (!state.status || /^Enter /i.test(state.status));
+        if (!isIdlePrompt) {
+            for (const n of buildOutputNodes()) dockResultEl.appendChild(n);
+        }
+    }
+}
+
+function refreshMoveLabCard() {
+    renderMoveLabState(moveLabLastState);
+}
+
+function clearMoveLab(clearInput = false) {
+    if (moveLabController) {
+        moveLabController.abort();
+        moveLabController = null;
+    }
+    window.clearArrow?.('moveLab');
+    window.clearArrow?.('moveLabReply');
+    if (clearInput) {
+        const i1 = window.chessHelperUi?.getEl?.('ch-move-lab-input');
+        const i2 = window.chessHelperUi?.getEl?.('ch-dock-move-lab-input');
+        if (i1) i1.value = '';
+        if (i2) i2.value = '';
+    }
+    const cfg = getMoveLabConfig();
+    const liveFen = getFEN() || '';
+    renderMoveLabState({
+        fen: liveFen,
+        loading: false,
+        status: liveFen ? `Enter a move (D${cfg.depth})` : 'Open a live board first',
+        result: null,
+        sourceLabel: ''
+    });
+}
+
+function syncMoveLabForFen(fen) {
+    const cfg = getMoveLabConfig();
+    if (!fen) {
+        moveLabCurrentFen = '';
+        if (moveLabController) moveLabController.abort();
+        moveLabController = null;
+        window.clearArrow?.('moveLab');
+        window.clearArrow?.('moveLabReply');
+        renderMoveLabState({ fen: '', loading: false, status: 'Open a live board first', result: null, sourceLabel: '' });
+        return;
+    }
+    if (fen === moveLabCurrentFen) {
+        refreshMoveLabCard();
+        return;
+    }
+    moveLabCurrentFen = fen;
+    if (moveLabController) moveLabController.abort();
+    moveLabController = null;
+    window.clearArrow?.('moveLab');
+    window.clearArrow?.('moveLabReply');
+    renderMoveLabState({
+        fen,
+        loading: false,
+        status: `Enter a move (D${cfg.depth})`,
+        result: null,
+        sourceLabel: ''
+    });
+}
+
+function fetchMujahiMoveLab(fen, uci, depth, signal) {
+    const baseUrl = getMujahiBaseUrl();
+    return new Promise((resolve, reject) => {
+        if (signal?.aborted) { reject(localEngineAbortError()); return; }
+        if (typeof chrome === 'undefined' || !chrome.runtime?.sendMessage) {
+            reject(new Error('Extension runtime bridge unavailable.'));
+            return;
+        }
+        let settled = false;
+        const onAbort = () => {
+            if (settled) return;
+            settled = true;
+            reject(localEngineAbortError());
+        };
+        signal?.addEventListener('abort', onAbort, { once: true });
+        chrome.runtime.sendMessage({
+            type: 'MUJAHI_MOVE_LAB',
+            baseUrl,
+            fen,
+            move: uci,
+            depth,
+            timeoutMs: 45000,
+            licenseKey: getActiveLicenseKey(),
+            installId: getInstallId()
+        }, (res) => {
+            signal?.removeEventListener('abort', onAbort);
+            if (settled || signal?.aborted) return;
+            settled = true;
+            const lastErr = chrome.runtime.lastError;
+            if (lastErr) { reject(new Error(lastErr.message)); return; }
+            if (!res?.ok) {
+                const err = new Error(res?.error || 'MUJAHI MoveLab failed');
+                err.status = Number(res?.status) || 0;
+                err.code = res?.code || '';
+                reject(err);
+                return;
+            }
+            if (res.payload?.quota) syncQuotaFromMujahi(res.payload.quota);
+            resolve(res.payload);
+        });
+    });
+}
+
+async function runLocalWasmMoveLab(fen, resolved, depth, signal) {
+    const activeColor = (fen.split(/\s+/)[1] || 'w') === 'b' ? 'b' : 'w';
+    const res = await runLocalWasmMultiPv(fen, {
+        depth,
+        multiPv: 1,
+        searchMoves: [resolved.uci],
+        signal
+    });
+    if (res?.terminal) {
+        return { found: false, reason: 'terminal', sourceLabel: 'SF19 Local' };
+    }
+    const lines = Array.isArray(res?.lines) ? res.lines : [];
+    const line = lines.find(l => l && l.move === resolved.uci) || lines[0];
+    if (!line || (line.move && line.move !== resolved.uci)) {
+        return { found: false, reason: 'illegal_move', sourceLabel: 'SF19 Local' };
+    }
+
+    const pv = Array.isArray(line.pv) && line.pv.length ? line.pv.slice(0, 8) : [resolved.uci];
+    let opponentReply = pv[1] || null;
+    if (!opponentReply && resolved.afterFen) {
+        const afterPos = generateLegalMovesFromFen(resolved.afterFen);
+        if (afterPos && afterPos.moves.length) {
+            const replyRes = await runLocalWasmMultiPv(resolved.afterFen, {
+                depth: Math.max(4, Math.min(8, depth)),
+                multiPv: 1,
+                signal
+            });
+            const replyLine = replyRes?.lines?.[0];
+            const replyMove = replyLine?.move || replyRes?.bestmove || null;
+            if (replyMove) {
+                opponentReply = replyMove;
+                if (Array.isArray(replyLine?.pv) && replyLine.pv.length) {
+                    pv.push(...replyLine.pv.slice(0, 7));
+                } else {
+                    pv.push(replyMove);
+                }
+            }
+        }
+    }
+
+    const whiteCp = Number.isFinite(line.rawCp)
+        ? line.rawCp
+        : (Number.isFinite(line.evaluation) ? Math.round(line.evaluation * 100) : null);
+    const whiteMate = line.mate !== null && line.mate !== undefined && Number.isFinite(Number(line.mate))
+        ? Number(line.mate)
+        : null;
+    const whiteWin = computeWhiteWinPercent({ rawCp: whiteCp, evaluation: line.evaluation, mate: whiteMate });
+    const moverWinPercent = whiteWin !== null ? Math.round(activeColor === 'w' ? whiteWin : 100 - whiteWin) : null;
+
+    return {
+        found: true,
+        move: resolved.uci,
+        san: resolved.san,
+        opponentReply,
+        replySan: opponentReply && resolved.afterFen ? getSanForUciOnFen(resolved.afterFen, opponentReply) : '',
+        evalCp: whiteCp,
+        mate: whiteMate,
+        evalLabel: formatMoveLabEvalLabel({ whiteCp, whiteMate }),
+        moverWinPercent,
+        depth: Number(line.depth) || depth,
+        pv: pv.slice(0, 8),
+        sourceLabel: 'SF19 Local'
+    };
+}
+
+async function runLocalWasmMoveLabWithRetry(fen, resolved, depth, signal) {
+    if (localEngineFailure) {
+        resetLocalEngineRuntime({ terminate: true, error: localEngineAbortError() });
+    }
+    const prevSuppress = localEngineSuppressModal;
+    localEngineSuppressModal = true;
+    try {
+        return await runLocalWasmMoveLab(fen, resolved, depth, signal);
+    } finally {
+        localEngineSuppressModal = prevSuppress;
+    }
+}
+
+async function runHostedMoveLab(fen, resolved, depth, signal) {
+    const afterFen = resolved.afterFen || applyUciMoveToSacFen(fen, resolved.uci);
+    if (!afterFen) throw new Error('Could not apply move to board.');
+    const activeColor = (fen.split(/\s+/)[1] || 'w') === 'b' ? 'b' : 'w';
+    const hostedDepth = Math.min(15, Math.max(1, depth - 1));
+    const url = `https://stockfish.online/api/s/v2.php?fen=${encodeURIComponent(afterFen)}&depth=${hostedDepth}`;
+    const data = await fetchJsonWithRetry(url, signal ? { signal } : {}, `MoveLab depth ${hostedDepth}`);
+    if (!data?.success) {
+        throw new Error(data?.data || 'Hosted engine failed for this move.');
+    }
+
+    const bestParts = typeof data.bestmove === 'string' ? data.bestmove.trim().split(/\s+/) : [];
+    const oppReplyRaw = bestParts[1] && bestParts[1] !== '(none)' ? bestParts[1] : null;
+    const rawEval = data.evaluation ?? data.eval ?? data.score;
+    const numEval = rawEval === null || rawEval === undefined || rawEval === '' ? null : Number(rawEval);
+    const whiteCp = Number.isFinite(numEval) ? Math.round(numEval * 100) : null;
+    const rawMate = data.mate;
+    const whiteMate = rawMate === null || rawMate === undefined || rawMate === '' || rawMate === 'null' ? null : Number(rawMate);
+    const contStr = typeof data.continuation === 'string' ? data.continuation.trim() : '';
+    const contList = contStr ? contStr.split(/\s+/).filter(Boolean) : [];
+    const opponentReply = oppReplyRaw || contList[0] || null;
+    const pv = [resolved.uci, ...(opponentReply ? (contList[0] === opponentReply ? contList : [opponentReply, ...contList]) : contList)].slice(0, 8);
+    const whiteWin = computeWhiteWinPercent({ rawCp: whiteCp, evaluation: numEval, mate: whiteMate });
+    const moverWinPercent = whiteWin !== null ? Math.round(activeColor === 'w' ? whiteWin : 100 - whiteWin) : null;
+
+    return {
+        found: true,
+        move: resolved.uci,
+        san: resolved.san,
+        opponentReply,
+        replySan: opponentReply ? getSanForUciOnFen(afterFen, opponentReply) : '',
+        evalCp: whiteCp,
+        mate: Number.isFinite(whiteMate) ? whiteMate : null,
+        evalLabel: formatMoveLabEvalLabel({ whiteCp, whiteMate: Number.isFinite(whiteMate) ? whiteMate : null }),
+        moverWinPercent,
+        depth: Number(data.depth) || depth,
+        pv,
+        sourceLabel: 'Hosted SF'
+    };
+}
+
+async function analyzeMoveLab(rawInput) {
+    if (isAccessBlocked()) { refreshMoveLabCard(); return; }
+    const cfg = getMoveLabConfig();
+    if (!cfg.enabled) { refreshMoveLabCard(); return; }
+    const fen = getFEN();
+    if (!fen) {
+        renderMoveLabState({ fen: '', loading: false, isError: true, status: 'Open a live board first', result: null, sourceLabel: '' });
+        return;
+    }
+
+    moveLabCurrentFen = fen;
+    const resolved = resolveMoveLabInput(fen, rawInput);
+    if (!resolved.ok) {
+        window.clearArrow?.('moveLab');
+        window.clearArrow?.('moveLabReply');
+        renderMoveLabState({
+            fen,
+            loading: false,
+            isError: true,
+            status: resolved.error,
+            result: null,
+            sourceLabel: ''
+        });
+        return;
+    }
+
+    // Immediate visual preview of the entered move while the engine calculates
+    window.drawArrow?.('moveLab', resolved.uci);
+    window.clearArrow?.('moveLabReply');
+
+    // Check immediate checkmate / stalemate after the move before spinning the engine
+    if (resolved.afterFen) {
+        const afterPos = generateLegalMovesFromFen(resolved.afterFen);
+        if (afterPos && afterPos.moves.length === 0) {
+            const oppColor = afterPos.activeColor;
+            const ourColor = oppColor === 'w' ? 'b' : 'w';
+            const isMate = isKingInCheckOnBoard(afterPos.board, oppColor);
+            const whiteMate = isMate ? (ourColor === 'w' ? 1 : -1) : null;
+            const whiteCp = isMate ? null : 0;
+            const immediateResult = {
+                found: true,
+                move: resolved.uci,
+                san: resolved.san,
+                opponentReply: null,
+                replySan: '',
+                evalCp: whiteCp,
+                mate: whiteMate,
+                evalLabel: isMate ? (ourColor === 'w' ? '+M1' : '-M1') : '0.00',
+                moverWinPercent: isMate ? 100 : 50,
+                depth: cfg.depth,
+                pv: [resolved.uci],
+                afterMateText: isMate ? 'Checkmate' : 'Stalemate'
+            };
+            renderMoveLabState({
+                fen,
+                loading: false,
+                isError: false,
+                status: '',
+                result: immediateResult,
+                sourceLabel: 'Immediate'
+            });
+            return;
+        }
+    }
+
+    const provider = getEngineProvider();
+    const cacheKey = `${provider}|${fen}|${resolved.uci}|${cfg.depth}`;
+    const cached = moveLabCache.get(cacheKey);
+    if (cached) {
+        renderMoveLabState({ fen, ...cached });
+        return;
+    }
+
+    if (moveLabController) moveLabController.abort();
+    const controller = new AbortController();
+    moveLabController = controller;
+    renderMoveLabState({
+        fen,
+        loading: true,
+        isError: false,
+        status: `Analyzing ${resolved.san} @ D${cfg.depth}…`,
+        result: null,
+        sourceLabel: ''
+    });
+
+    try {
+        let out = null;
+        if (provider === 'mujahi') {
+            try {
+                const payload = await fetchMujahiMoveLab(fen, resolved.uci, cfg.depth, controller.signal);
+                out = {
+                    found: payload?.found !== false,
+                    move: payload?.move || resolved.uci,
+                    san: resolved.san,
+                    opponentReply: payload?.opponentReply || null,
+                    replySan: (payload?.opponentReply && resolved.afterFen) ? getSanForUciOnFen(resolved.afterFen, payload.opponentReply) : '',
+                    evalCp: payload?.evalCp ?? null,
+                    mate: payload?.mate ?? null,
+                    evalLabel: payload?.evalLabel || formatMoveLabEvalLabel({ whiteCp: payload?.evalCp, whiteMate: payload?.mate }),
+                    moverWinPercent: payload?.moverWinPercent ?? null,
+                    depth: Number(payload?.depth) || cfg.depth,
+                    pv: Array.isArray(payload?.pv) ? payload.pv : [resolved.uci],
+                    sourceLabel: 'MUJAHI SF19'
+                };
+            } catch (apiErr) {
+                if (apiErr?.name === 'AbortError' || controller.signal.aborted) return;
+                if (['LICENSE_KEY_REQUIRED', 'INVALID_KEY', 'MOVES_EXHAUSTED', 'ACCESS_DISABLED'].includes(apiErr?.code)) {
+                    handleMujahiError(apiErr);
+                    throw apiErr;
+                }
+                out = await runLocalWasmMoveLabWithRetry(fen, resolved, cfg.depth, controller.signal);
+            }
+        } else if (provider === 'wasm') {
+            out = await runLocalWasmMoveLabWithRetry(fen, resolved, cfg.depth, controller.signal);
+        } else {
+            try {
+                out = await runLocalWasmMoveLabWithRetry(fen, resolved, cfg.depth, controller.signal);
+            } catch (wasmErr) {
+                if (wasmErr?.name === 'AbortError' || controller.signal.aborted) return;
+                out = await runHostedMoveLab(fen, resolved, cfg.depth, controller.signal);
+            }
+        }
+
+        if (controller.signal.aborted || getFEN() !== fen) return;
+        const nextState = out?.found
+            ? { fen, loading: false, isError: false, status: '', result: out, sourceLabel: out.sourceLabel || '' }
+            : { fen, loading: false, isError: true, status: 'Move could not be evaluated in this position', result: null, sourceLabel: out?.sourceLabel || '' };
+
+        if (out?.found) {
+            setBoundedCache(moveLabCache, cacheKey, nextState, 160);
+        }
+        renderMoveLabState(nextState);
+    } catch (err) {
+        if (err?.name === 'AbortError' || controller.signal.aborted) return;
+        if (getFEN() === fen) {
+            renderMoveLabState({
+                fen,
+                loading: false,
+                isError: true,
+                status: err?.message || 'Move analysis failed — try again',
+                result: null,
+                sourceLabel: ''
+            });
+        }
+    } finally {
+        if (moveLabController === controller) moveLabController = null;
+    }
+}
+
 async function fetchEngineBestMove(fen, depth, signal = null) {
     if (isAccessBlocked()) return false;
     const provider = getEngineProvider();
@@ -4138,8 +4785,10 @@ async function checkTurnAndPlay() {
         if (activeAnalysisController) activeAnalysisController.abort();
         if (softMistakesController) softMistakesController.abort();
         if (sacFinderController) sacFinderController.abort();
+        if (moveLabController) moveLabController.abort();
         softMistakesController = null;
         sacFinderController = null;
+        moveLabController = null;
         mujahiProvider?.cancelAll();
         lastObservedFen = '';
         activeAnalysisFen = '';
@@ -4147,6 +4796,7 @@ async function checkTurnAndPlay() {
         superModeClearBoardOverlay();
         refreshSoftMistakesCard();
         refreshSacFinderCard();
+        refreshMoveLabCard();
         return;
     }
     checkForGameEnd();
@@ -4155,6 +4805,7 @@ async function checkTurnAndPlay() {
     updateSuperModeLocal(fen);
     syncSoftMistakesForFen(fen);
     syncSacFinderForFen(fen);
+    syncMoveLabForFen(fen);
 
     // Always read the current FEN, even while older requests are still running.
     if (fen !== lastObservedFen) {
@@ -4303,8 +4954,10 @@ function onVisibilityChange() {
         if (activeAnalysisController) activeAnalysisController.abort();
         if (softMistakesController) softMistakesController.abort();
         if (sacFinderController) sacFinderController.abort();
+        if (moveLabController) moveLabController.abort();
         softMistakesController = null;
         sacFinderController = null;
+        moveLabController = null;
         mujahiProvider?.cancelAll();
         analysisGeneration++;
         activeAnalysisFen = '';
@@ -4354,6 +5007,9 @@ window.chessHelperEngine = {
     findSacFinder: findSacFinder,
     clearSacFinder: clearSacFinder,
     refreshSacFinderCard: refreshSacFinderCard,
+    analyzeMoveLab: analyzeMoveLab,
+    clearMoveLab: clearMoveLab,
+    refreshMoveLabCard: refreshMoveLabCard,
     reviewSuperModeSession: reviewSuperModeSession,
     getSuperModeSession: () => superModeSession.slice()
 };

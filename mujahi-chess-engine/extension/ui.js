@@ -50,6 +50,7 @@ const SUPER_MODE_FEATURES = [
     { key: 'evalDrop', label: 'Small evaluation-drop alerts', group: 'Engine insights' },
     { key: 'softMistakes', label: 'Soft mistake finder', group: 'Engine insights' },
     { key: 'sacFinder', label: 'SAC FINDER', group: 'Engine insights' },
+    { key: 'moveLab', label: 'MoveLab', group: 'Engine insights' },
     { key: 'opponentBestMove', label: 'Opponent best move', group: 'Engine insights' },
     { key: 'engineTelemetry', label: 'Engine telemetry (NPS)', group: 'Position lookups' },
     { key: 'evalGraph', label: 'Eval sparkline', group: 'Position lookups' },
@@ -705,7 +706,8 @@ input:checked+.ch-slider:before {
   max-width: calc(100vw - 16px);
 }
 .ch-soft-mistakes-dock,
-.ch-sac-finder-dock {
+.ch-sac-finder-dock,
+.ch-move-lab-dock {
   pointer-events: auto;
   max-width: 100%;
 }
@@ -839,6 +841,141 @@ input:checked+.ch-slider:before {
   color: var(--ch-text-primary);
   background: rgba(255, 255, 255, 0.08);
 }
+.ch-move-lab-card {
+  margin: -4px 0 12px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid rgba(129, 140, 248, 0.30);
+  background: rgba(129, 140, 248, 0.07);
+}
+.ch-move-lab-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+  color: var(--ch-text-secondary);
+  font-size: 10px;
+}
+.ch-move-lab-head strong {
+  color: #c7d2fe;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.ch-move-lab-head strong span {
+  color: var(--ch-text-secondary);
+  font-size: 9px;
+  font-weight: 600;
+  letter-spacing: 0;
+  text-transform: none;
+}
+.ch-move-lab-form {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+.ch-move-lab-input {
+  min-width: 0;
+  flex: 1;
+  padding: 4px 7px;
+  border-radius: 6px;
+  border: 1px solid rgba(129, 140, 248, 0.35);
+  background: rgba(0, 0, 0, 0.35);
+  color: var(--ch-text-primary);
+  font: 600 11px/1.25 ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  outline: none;
+}
+.ch-move-lab-input:focus {
+  border-color: #818cf8;
+  background: rgba(0, 0, 0, 0.52);
+}
+.ch-move-lab-dock-input {
+  width: 78px;
+  flex: 0 0 auto;
+  padding: 3px 6px;
+  font-size: 10px;
+}
+.ch-move-lab-go-btn {
+  padding: 4px 9px;
+  border: 1px solid rgba(129, 140, 248, 0.55);
+  border-radius: 6px;
+  background: rgba(129, 140, 248, 0.22);
+  color: #e0e7ff;
+  font: 700 10px/1.2 var(--ch-font);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 0.15s ease;
+}
+.ch-move-lab-go-btn:hover:not(:disabled) {
+  background: rgba(129, 140, 248, 0.35);
+}
+.ch-move-lab-go-btn:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+.ch-move-lab-dock-bar {
+  border-color: rgba(129, 140, 248, 0.44);
+}
+.ch-move-lab-result {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  margin-top: 6px;
+}
+.ch-move-lab-dock-result {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+}
+.ch-move-lab-dock-result:empty {
+  display: none;
+}
+.ch-move-lab-eval-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 7px;
+  border-radius: 6px;
+  background: rgba(129, 140, 248, 0.16);
+  border: 1px solid rgba(129, 140, 248, 0.42);
+  color: #e0e7ff;
+  font: 700 10px/1.25 var(--ch-font);
+  font-variant-numeric: tabular-nums;
+}
+.ch-move-lab-eval-pill.is-positive {
+  border-color: rgba(74, 222, 128, 0.5);
+  background: rgba(74, 222, 128, 0.14);
+  color: #bbf7d0;
+}
+.ch-move-lab-eval-pill.is-negative {
+  border-color: rgba(248, 113, 113, 0.5);
+  background: rgba(248, 113, 113, 0.14);
+  color: #fecaca;
+}
+.ch-move-lab-reply-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 7px;
+  border-radius: 6px;
+  background: rgba(251, 146, 60, 0.14);
+  border: 1px solid rgba(251, 146, 60, 0.42);
+  color: #fed7aa;
+  font: 600 10px/1.25 var(--ch-font);
+  font-variant-numeric: tabular-nums;
+}
+.ch-move-lab-error {
+  color: #fca5a5;
+  font-size: 10px;
+  line-height: 1.3;
+}
 `;
 
 const BOARD_SHADOW_CSS = `
@@ -901,6 +1038,8 @@ const BOARD_SHADOW_CSS = `
 .ch-arrow-svg-database { z-index: 999; }
 .ch-arrow-svg-softMistake { z-index: 998; }
 .ch-arrow-svg-sacFinder { z-index: 998; }
+.ch-arrow-svg-moveLab { z-index: 999; }
+.ch-arrow-svg-moveLabReply { z-index: 998; }
 
 .ch-board-overlay-inner.tab-hidden .ch-arrow-line { animation-play-state: paused !important; }
 @media (prefers-reduced-motion: reduce) {
@@ -1038,6 +1177,7 @@ function applyAccessBlockedUI(blocked, installId = '', reason = '') {
     const headerControls = uiEl('ch-header-controls');
     const dock = uiEl('ch-soft-mistakes-dock');
     const sacDock = uiEl('ch-sac-finder-dock');
+    const moveLabDock = uiEl('ch-move-lab-dock');
     const idCode = uiEl('ch-blocked-install-id');
     const reasonText = uiEl('ch-blocked-reason');
     if (idCode) {
@@ -1060,6 +1200,9 @@ function applyAccessBlockedUI(blocked, installId = '', reason = '') {
     }
     if (sacDock && blocked) {
         sacDock.style.display = 'none';
+    }
+    if (moveLabDock && blocked) {
+        moveLabDock.style.display = 'none';
     }
     if (blocked) {
         clearAllArrowsDomOnly();
@@ -1226,6 +1369,18 @@ function initUI() {
                 <div id="ch-sac-finder-list" class="ch-soft-mistakes-list"><span class="ch-soft-mistakes-status">Click Find to scan sacrifice moves</span></div>
             </section>
 
+            <section id="ch-move-lab-card" class="ch-move-lab-card" style="display:none;" title="Analyze a specific move at the green arrow depth">
+                <div class="ch-move-lab-head">
+                    <strong>MOVELAB <span id="ch-move-lab-depth-label">D${_savedD15}</span></strong>
+                    <button type="button" id="ch-btn-clear-move-lab" class="ch-sm-dock-close" style="display:none;" title="Clear MoveLab analysis" aria-label="Clear MoveLab analysis">✕</button>
+                </div>
+                <form id="ch-move-lab-form" class="ch-move-lab-form" autocomplete="off">
+                    <input type="text" id="ch-move-lab-input" class="ch-move-lab-input" placeholder="Nf3 or g1f3" maxlength="10" spellcheck="false" autocomplete="off">
+                    <button type="submit" id="ch-btn-move-lab-run" class="ch-move-lab-go-btn" title="Analyze entered move at green arrow depth">Go</button>
+                </form>
+                <div id="ch-move-lab-result" class="ch-move-lab-result"><span class="ch-soft-mistakes-status">Enter a move (e.g. Nf3, exd5, O-O, g1f3)</span></div>
+            </section>
+
             <div class="ch-row" style="margin-bottom: 12px;" id="ch-premium-block">
                 <span class="ch-label" style="color: #FFD700; display:flex; align-items:center;">
                     Human Style 👑 <button class="ch-info-btn" id="ch-human-info">i</button>
@@ -1368,6 +1523,10 @@ function initUI() {
                 </div>
                 <p class="ch-autoplay-delay-note" id="ch-sac-finder-settings-note">Finds pawn-to-queen direct or indirect hangs keeping eval &gt; 0 (Depth 12 scan).</p>
             </section>
+            <section class="ch-super-settings-group ch-super-options-group ch-soft-mistakes-settings-group">
+                <div class="ch-super-settings-group-title">MoveLab (on-demand)</div>
+                <p class="ch-autoplay-delay-note" id="ch-move-lab-settings-note" style="margin-top:0;">Enter any move (SAN like Nf3, O-O, exd5 or UCI like g1f3) to see its eval (+0.01 / -0.53) and opponent reply arrow. Uses green arrow depth (currently D${_savedD15}).</p>
+            </section>
             <div class="ch-super-settings-actions">
                 <button type="button" class="ch-btn ch-btn-secondary" id="ch-supermode-review">Review this session</button>
                 <button type="button" class="ch-btn ch-btn-secondary" id="ch-supermode-clear" title="Turn off all SuperMode overlays">Clear all</button>
@@ -1478,8 +1637,24 @@ function initUI() {
             <button type="button" id="ch-dock-clear-sacs" class="ch-sm-dock-close" style="display:none;" title="Clear sacrifice finder results" aria-label="Clear sacrifice finder results">✕</button>
         </div>`;
 
+    const moveLabDockEl = document.createElement('div');
+    moveLabDockEl.id = 'ch-move-lab-dock';
+    moveLabDockEl.className = 'ch-move-lab-dock';
+    moveLabDockEl.style.display = 'none';
+    moveLabDockEl.setAttribute('role', 'region');
+    moveLabDockEl.setAttribute('aria-label', 'MoveLab');
+    moveLabDockEl.innerHTML = `
+        <form id="ch-dock-move-lab-form" class="ch-sm-dock-bar ch-move-lab-dock-bar" autocomplete="off">
+            <span id="ch-dock-move-lab-range" class="ch-sm-dock-range">MOVELAB · D${_savedD15}</span>
+            <input type="text" id="ch-dock-move-lab-input" class="ch-move-lab-input ch-move-lab-dock-input" placeholder="Nf3 / g1f3" maxlength="10" spellcheck="false" autocomplete="off">
+            <button type="submit" id="ch-dock-move-lab-run" class="ch-move-lab-go-btn" title="Analyze entered move at green arrow depth">Go</button>
+            <div id="ch-dock-move-lab-result" class="ch-move-lab-dock-result"></div>
+            <button type="button" id="ch-dock-clear-move-lab" class="ch-sm-dock-close" style="display:none;" title="Clear MoveLab result" aria-label="Clear MoveLab result">✕</button>
+        </form>`;
+
     insightsDocksEl.appendChild(softMistakesDockEl);
     insightsDocksEl.appendChild(sacFinderDockEl);
+    insightsDocksEl.appendChild(moveLabDockEl);
 
     rootEl.appendChild(bubbleEl);
     rootEl.appendChild(insightsDocksEl);
@@ -1506,6 +1681,7 @@ function initUI() {
     if (window.chessHelperEngine?.updateMoveUI) window.chessHelperEngine.updateMoveUI();
     if (window.chessHelperEngine?.refreshSoftMistakesCard) window.chessHelperEngine.refreshSoftMistakesCard();
     if (window.chessHelperEngine?.refreshSacFinderCard) window.chessHelperEngine.refreshSacFinderCard();
+    if (window.chessHelperEngine?.refreshMoveLabCard) window.chessHelperEngine.refreshMoveLabCard();
 }
 
 // --- DRAG LOGIC ---
@@ -1520,7 +1696,7 @@ function setupDragEvents() {
 }
 function dragStart(e) {
     const path = e.composedPath ? e.composedPath() : [];
-    if (path.some(n => n === panelEl || n?.id === 'ch-insights-docks' || n?.id === 'ch-soft-mistakes-dock' || n?.id === 'ch-sac-finder-dock')) return;
+    if (path.some(n => n === panelEl || n?.id === 'ch-insights-docks' || n?.id === 'ch-soft-mistakes-dock' || n?.id === 'ch-sac-finder-dock' || n?.id === 'ch-move-lab-dock')) return;
     drag.active = true;
     drag.lastTime = Date.now();
     if (e.type === 'touchstart') {
@@ -1725,6 +1901,7 @@ function setupButtonEvents() {
                 if (window.chessHelperEngine?.refreshSuperMode) window.chessHelperEngine.refreshSuperMode();
                 if (window.chessHelperEngine?.refreshSoftMistakesCard) window.chessHelperEngine.refreshSoftMistakesCard();
                 if (window.chessHelperEngine?.refreshSacFinderCard) window.chessHelperEngine.refreshSacFinderCard();
+                if (window.chessHelperEngine?.refreshMoveLabCard) window.chessHelperEngine.refreshMoveLabCard();
                 window.syncStreamerCompanion(true);
                 pingStreamerCompanion();
             } else {
@@ -1738,6 +1915,7 @@ function setupButtonEvents() {
                 if (window.chessHelperEngine?.refreshSuperMode) window.chessHelperEngine.refreshSuperMode();
                 if (window.chessHelperEngine?.refreshSoftMistakesCard) window.chessHelperEngine.refreshSoftMistakesCard();
                 if (window.chessHelperEngine?.refreshSacFinderCard) window.chessHelperEngine.refreshSacFinderCard();
+                if (window.chessHelperEngine?.refreshMoveLabCard) window.chessHelperEngine.refreshMoveLabCard();
                 if (window.chessHelperEngine?.triggerAutoPlay) window.chessHelperEngine.triggerAutoPlay();
             }
         }, { signal });
@@ -1813,6 +1991,59 @@ function setupButtonEvents() {
         }, { signal });
     }
 
+    const moveLabForm = uiEl('ch-move-lab-form');
+    const moveLabInput = uiEl('ch-move-lab-input');
+    const moveLabClearBtn = uiEl('ch-btn-clear-move-lab');
+    const moveLabDockForm = uiEl('ch-dock-move-lab-form');
+    const moveLabDockInput = uiEl('ch-dock-move-lab-input');
+    const moveLabDockClearBtn = uiEl('ch-dock-clear-move-lab');
+
+    const bindMoveLabInputGuards = (inputEl, twinEl) => {
+        if (!inputEl) return;
+        for (const evtName of ['keydown', 'keyup', 'keypress']) {
+            inputEl.addEventListener(evtName, (e) => {
+                e.stopPropagation();
+                if (evtName === 'keydown' && e.key === 'Escape') {
+                    inputEl.blur();
+                }
+            }, { signal });
+        }
+        inputEl.addEventListener('input', () => {
+            if (twinEl && twinEl.value !== inputEl.value) {
+                twinEl.value = inputEl.value;
+            }
+        }, { signal });
+    };
+    bindMoveLabInputGuards(moveLabInput, moveLabDockInput);
+    bindMoveLabInputGuards(moveLabDockInput, moveLabInput);
+
+    if (moveLabForm) {
+        moveLabForm.addEventListener('submit', (e) => {
+            e.preventDefault();
+            if (window.chessHelperEngine?.analyzeMoveLab) {
+                window.chessHelperEngine.analyzeMoveLab(moveLabInput?.value || '');
+            }
+        }, { signal });
+    }
+    if (moveLabDockForm) {
+        moveLabDockForm.addEventListener('submit', (e) => {
+            e.preventDefault();
+            if (window.chessHelperEngine?.analyzeMoveLab) {
+                window.chessHelperEngine.analyzeMoveLab(moveLabDockInput?.value || '');
+            }
+        }, { signal });
+    }
+    if (moveLabClearBtn) {
+        moveLabClearBtn.addEventListener('click', () => {
+            if (window.chessHelperEngine?.clearMoveLab) window.chessHelperEngine.clearMoveLab(true);
+        }, { signal });
+    }
+    if (moveLabDockClearBtn) {
+        moveLabDockClearBtn.addEventListener('click', () => {
+            if (window.chessHelperEngine?.clearMoveLab) window.chessHelperEngine.clearMoveLab(true);
+        }, { signal });
+    }
+
     engineSettingsOverlay.querySelectorAll('input[name="ch-engine-provider"]').forEach(input => {
         input.addEventListener('change', (e) => {
             const provider = normalizeEngineProvider(e.target.value);
@@ -1841,6 +2072,7 @@ function setupButtonEvents() {
         } else if (window.chessHelperEngine?.triggerAutoPlay) window.chessHelperEngine.triggerAutoPlay();
         if (window.chessHelperEngine?.refreshSoftMistakesCard) window.chessHelperEngine.refreshSoftMistakesCard();
         if (window.chessHelperEngine?.refreshSacFinderCard) window.chessHelperEngine.refreshSacFinderCard();
+        if (window.chessHelperEngine?.refreshMoveLabCard) window.chessHelperEngine.refreshMoveLabCard();
     }, { signal });
 
     uiEl('ch-toggle-autoplay').addEventListener('change', (e) => {
@@ -1868,10 +2100,13 @@ function setupButtonEvents() {
         if (!e.target.checked) {
             window.clearArrow('softMistake');
             window.clearArrow('sacFinder');
+            window.clearArrow('moveLab');
+            window.clearArrow('moveLabReply');
         }
         if (window.chessHelperEngine?.refreshSuperMode) window.chessHelperEngine.refreshSuperMode();
         if (window.chessHelperEngine?.refreshSoftMistakesCard) window.chessHelperEngine.refreshSoftMistakesCard();
         if (window.chessHelperEngine?.refreshSacFinderCard) window.chessHelperEngine.refreshSacFinderCard();
+        if (window.chessHelperEngine?.refreshMoveLabCard) window.chessHelperEngine.refreshMoveLabCard();
     }, { signal });
 
     uiEl('ch-supermode-settings').addEventListener('click', () => superSettingsOverlay.classList.add('visible'), { signal });
@@ -1975,6 +2210,13 @@ function setupButtonEvents() {
                 if (!e.target.checked) window.clearArrow('sacFinder');
                 if (window.chessHelperEngine?.refreshSacFinderCard) window.chessHelperEngine.refreshSacFinderCard();
             }
+            if (key === 'moveLab') {
+                if (!e.target.checked) {
+                    window.clearArrow('moveLab');
+                    window.clearArrow('moveLabReply');
+                }
+                if (window.chessHelperEngine?.refreshMoveLabCard) window.chessHelperEngine.refreshMoveLabCard();
+            }
             if (window.chessHelperEngine?.refreshSuperMode) window.chessHelperEngine.refreshSuperMode();
         }, { signal });
     });
@@ -2020,8 +2262,11 @@ function setupButtonEvents() {
         syncSacFinderSettingsAvailability();
         window.clearArrow('softMistake');
         window.clearArrow('sacFinder');
+        window.clearArrow('moveLab');
+        window.clearArrow('moveLabReply');
         if (window.chessHelperEngine?.refreshSoftMistakesCard) window.chessHelperEngine.refreshSoftMistakesCard();
         if (window.chessHelperEngine?.refreshSacFinderCard) window.chessHelperEngine.refreshSacFinderCard();
+        if (window.chessHelperEngine?.refreshMoveLabCard) window.chessHelperEngine.refreshMoveLabCard();
         if (window.chessHelperEngine?.refreshSuperMode) window.chessHelperEngine.refreshSuperMode();
     }, { signal });
 
@@ -2034,6 +2279,13 @@ function setupButtonEvents() {
             e.target.value = val;
             window.chessHelper.arrows[key].depth = val;
             localStorage.setItem(lsDepthKey, val);
+            if (key === 'd15') {
+                const mlNote = uiEl('ch-move-lab-settings-note');
+                if (mlNote) {
+                    mlNote.textContent = `Enter any move (SAN like Nf3, O-O, exd5 or UCI like g1f3) to see its eval (+0.01 / -0.53) and opponent reply arrow. Uses green arrow depth (currently D${val}).`;
+                }
+                if (window.chessHelperEngine?.refreshMoveLabCard) window.chessHelperEngine.refreshMoveLabCard();
+            }
             if (window.chessHelperEngine?.triggerAutoPlay) window.chessHelperEngine.triggerAutoPlay();
         }, { signal });
 
@@ -2214,12 +2466,14 @@ function setupButtonEvents() {
 
 // --- VISUALIZATION ---
 const ARROW_CONFIG = {
-    d15:         { stroke: '#4ade80', hlStart: 'rgba(74,222,128,0.35)', hlEnd: 'rgba(74,222,128,0.55)', speed: 1.0   },
-    d10:         { stroke: '#2dd4bf', hlStart: 'rgba(45,212,191,0.35)', hlEnd: 'rgba(45,212,191,0.55)', speed: 1.3   },
-    d5:          { stroke: '#38bdf8', hlStart: 'rgba(56,189,248,0.35)', hlEnd: 'rgba(56,189,248,0.55)', speed: 0.75  },
-    database:    { stroke: '#5aa4ff', hlStart: 'rgba(67,126,255,0.35)', hlEnd: 'rgba(90,164,255,0.55)', speed: 0.9   },
-    softMistake: { stroke: '#f59e0b', hlStart: 'rgba(245,158,11,0.28)', hlEnd: 'rgba(245,158,11,0.48)', speed: 1.15  },
-    sacFinder:   { stroke: '#fb7185', hlStart: 'rgba(244,63,94,0.28)',  hlEnd: 'rgba(244,63,94,0.50)',  speed: 0.95  },
+    d15:          { stroke: '#4ade80', hlStart: 'rgba(74,222,128,0.35)',  hlEnd: 'rgba(74,222,128,0.55)',  speed: 1.0   },
+    d10:          { stroke: '#2dd4bf', hlStart: 'rgba(45,212,191,0.35)',  hlEnd: 'rgba(45,212,191,0.55)',  speed: 1.3   },
+    d5:           { stroke: '#38bdf8', hlStart: 'rgba(56,189,248,0.35)',  hlEnd: 'rgba(56,189,248,0.55)',  speed: 0.75  },
+    database:     { stroke: '#5aa4ff', hlStart: 'rgba(67,126,255,0.35)',  hlEnd: 'rgba(90,164,255,0.55)',  speed: 0.9   },
+    softMistake:  { stroke: '#f59e0b', hlStart: 'rgba(245,158,11,0.28)',  hlEnd: 'rgba(245,158,11,0.48)',  speed: 1.15  },
+    sacFinder:    { stroke: '#fb7185', hlStart: 'rgba(244,63,94,0.28)',   hlEnd: 'rgba(244,63,94,0.50)',   speed: 0.95  },
+    moveLab:      { stroke: '#818cf8', hlStart: 'rgba(129,140,248,0.32)', hlEnd: 'rgba(129,140,248,0.54)', speed: 1.05  },
+    moveLabReply: { stroke: '#fb923c', hlStart: 'rgba(251,146,60,0.28)',  hlEnd: 'rgba(251,146,60,0.48)',  speed: 0.85  },
 };
 
 const _colToNum = { 'a': 1, 'b': 2, 'c': 3, 'd': 4, 'e': 5, 'f': 6, 'g': 7, 'h': 8 };
@@ -2231,6 +2485,7 @@ window.chessHelperStreamerState = {
     superMode: null,
     softMistakes: null,
     sacFinder: null,
+    moveLab: null,
     fen: '',
 };
 
@@ -2281,6 +2536,7 @@ function sendStreamerPayload() {
         superMode: window.chessHelperStreamerState.superMode || null,
         softMistakes: window.chessHelperStreamerState.softMistakes || null,
         sacFinder: window.chessHelperStreamerState.sacFinder || null,
+        moveLab: window.chessHelperStreamerState.moveLab || null,
         updatedAt: Date.now(),
     };
     try {
