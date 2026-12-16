@@ -269,15 +269,24 @@ function createCloudScanId(prefix = 'scan') {
     const rand = Math.random().toString(36).slice(2, 8);
     return `${prefix}_${Date.now().toString(36)}_${rand}`;
 }
+function isImmediateCloudFallbackError(err) {
+    if (!err) return false;
+    const code = String(err.code || '');
+    const status = Number(err.status) || 0;
+    if (status === 404 || code === 'NOT_FOUND' || code === 'UNSUPPORTED_PARAMETER') return true;
+    if (code === 'LICENSE_KEY_REQUIRED' && !getActiveLicenseKey()) return true;
+    return false;
+}
 function isTerminalCloudError(err) {
     if (!err) return false;
     if (err.name === 'AbortError') return true;
+    if (isImmediateCloudFallbackError(err)) return false;
     const code = String(err.code || '');
     const status = Number(err.status) || 0;
     if (['ACCESS_DISABLED', 'INVALID_FEN', 'MOVES_EXHAUSTED', 'LICENSE_KEY_REQUIRED', 'INVALID_KEY', 'DEPTH_LOCKED', 'INVALID_MOVE', 'INVALID_DEPTH', 'INVALID_RANGE', 'INVALID_COUNT', 'CORS_FORBIDDEN'].includes(code)) {
         return true;
     }
-    return status === 400 || status === 401 || status === 403 || status === 404;
+    return status === 400 || status === 401 || status === 403;
 }
 function sleepWithAbort(ms, signal) {
     if (ms <= 0) return Promise.resolve();
@@ -307,7 +316,7 @@ async function runCloudWithRetry(feature, fn, { maxAttempts = 3, signal = null, 
         } catch (err) {
             if (signal?.aborted || err?.name === 'AbortError') throw err;
             lastErr = err;
-            if (isTerminalCloudError(err) || attempt >= maxAttempts) {
+            if (isTerminalCloudError(err) || isImmediateCloudFallbackError(err) || attempt >= maxAttempts) {
                 throw err;
             }
             const backoffMs = attempt === 1 ? 650 : 1250;

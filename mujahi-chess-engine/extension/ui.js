@@ -2127,8 +2127,10 @@ function setupButtonEvents() {
             if (res?.ok && (res.payload?.ready || res.payload?.engine?.ready)) {
                 const maxFree = res.payload?.maxDepths?.free ?? 15;
                 const maxPrem = res.payload?.maxDepths?.premium ?? 20;
-                cloudStatusEl.style.color = '#4ade80';
-                cloudStatusEl.textContent = `Cloud online · ${getCloudTierLabel()} (Free D${maxFree} / Prem D${maxPrem})`;
+                cloudStatusEl.style.color = res.payload?.legacyServer ? '#fbbf24' : '#4ade80';
+                cloudStatusEl.textContent = res.payload?.legacyServer
+                    ? `Cloud online (update Render for keyless/ClassLab)`
+                    : `Cloud online · ${getCloudTierLabel()} (Free D${maxFree} / Prem D${maxPrem})`;
             } else {
                 cloudStatusEl.style.color = '#f87171';
                 cloudStatusEl.textContent = `Cloud offline (${res?.error || `HTTP ${res?.status || 0}`}) · Local fallback ready`;

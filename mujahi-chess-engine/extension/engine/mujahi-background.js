@@ -49,6 +49,20 @@ function attachAuthHeaders(headers, { licenseKey, installId, scanId }) {
   return headers;
 }
 
+async function postWithLegacyScanHeaderFallback(url, headers, bodyObj, signal) {
+  const bodyJson = JSON.stringify(bodyObj);
+  let res = await fetch(url, { method: 'POST', headers, body: bodyJson, signal });
+  if (res.status === 403 && headers['X-Scan-Id']) {
+    const preview = await res.clone().json().catch(() => null);
+    if (preview?.error?.code === 'CORS_FORBIDDEN') {
+      const retryHeaders = { ...headers };
+      delete retryHeaders['X-Scan-Id'];
+      res = await fetch(url, { method: 'POST', headers: retryHeaders, body: bodyJson, signal });
+    }
+  }
+  return res;
+}
+
 async function analyzeJson({ baseUrl, fen, depths, timeoutMs, clientSessionId, licenseKey, installId, scanId, signal }) {
   const sessionId = clientSessionId || getSessionId();
   const url = `${normalizeBaseUrl(baseUrl)}/v1/analyze`;
@@ -57,18 +71,17 @@ async function analyzeJson({ baseUrl, fen, depths, timeoutMs, clientSessionId, l
     Accept: 'application/json',
     'X-Client-Session-Id': sessionId,
   }, { licenseKey, installId, scanId });
-  const res = await fetch(url, {
-    method: 'POST',
+  const res = await postWithLegacyScanHeaderFallback(
+    url,
     headers,
-    body: JSON.stringify({
+    {
       fen,
       depths,
       clientSessionId: sessionId,
-      ...(scanId ? { scanId } : {}),
       ...(timeoutMs ? { timeoutMs } : {}),
-    }),
-    signal,
-  });
+    },
+    signal
+  );
 
   const payload = await res.json().catch(() => null);
   if (!res.ok) {
@@ -83,19 +96,18 @@ async function analyzeSoftMistakes({ baseUrl, fen, minDropCp, maxDropCp, maxResu
     'Content-Type': 'application/json',
     Accept: 'application/json',
   }, { licenseKey, installId, scanId });
-  const res = await fetch(url, {
-    method: 'POST',
+  const res = await postWithLegacyScanHeaderFallback(
+    url,
     headers,
-    body: JSON.stringify({
+    {
       fen,
       minDropCp,
       maxDropCp,
       maxResults,
-      ...(scanId ? { scanId } : {}),
       ...(timeoutMs ? { timeoutMs } : {}),
-    }),
-    signal,
-  });
+    },
+    signal
+  );
 
   const payload = await res.json().catch(() => null);
   if (!res.ok) {
@@ -110,21 +122,20 @@ async function analyzeSacFinder({ baseUrl, fen, mode, maxDropCp, minAdvantageCp,
     'Content-Type': 'application/json',
     Accept: 'application/json',
   }, { licenseKey, installId, scanId });
-  const res = await fetch(url, {
-    method: 'POST',
+  const res = await postWithLegacyScanHeaderFallback(
+    url,
     headers,
-    body: JSON.stringify({
+    {
       fen,
       ...(mode ? { mode } : {}),
       ...(maxDropCp !== null && maxDropCp !== undefined ? { maxDropCp } : {}),
       minAdvantageCp,
       maxResults,
       ...(typeof trapCheck === 'boolean' ? { trapCheck } : {}),
-      ...(scanId ? { scanId } : {}),
       ...(timeoutMs ? { timeoutMs } : {}),
-    }),
-    signal,
-  });
+    },
+    signal
+  );
 
   const payload = await res.json().catch(() => null);
   if (!res.ok) {
@@ -139,18 +150,17 @@ async function analyzeMoveLab({ baseUrl, fen, move, depth, timeoutMs, licenseKey
     'Content-Type': 'application/json',
     Accept: 'application/json',
   }, { licenseKey, installId, scanId });
-  const res = await fetch(url, {
-    method: 'POST',
+  const res = await postWithLegacyScanHeaderFallback(
+    url,
     headers,
-    body: JSON.stringify({
+    {
       fen,
       move,
       ...(Number.isInteger(depth) ? { depth } : {}),
-      ...(scanId ? { scanId } : {}),
       ...(timeoutMs ? { timeoutMs } : {}),
-    }),
-    signal,
-  });
+    },
+    signal
+  );
 
   const payload = await res.json().catch(() => null);
   if (!res.ok) {
@@ -165,18 +175,17 @@ async function analyzeClassLab({ baseUrl, fen, depth, maxResults, timeoutMs, lic
     'Content-Type': 'application/json',
     Accept: 'application/json',
   }, { licenseKey, installId, scanId });
-  const res = await fetch(url, {
-    method: 'POST',
+  const res = await postWithLegacyScanHeaderFallback(
+    url,
     headers,
-    body: JSON.stringify({
+    {
       fen,
       ...(Number.isInteger(depth) ? { depth } : {}),
       ...(Number.isInteger(maxResults) ? { maxResults } : {}),
-      ...(scanId ? { scanId } : {}),
       ...(timeoutMs ? { timeoutMs } : {}),
-    }),
-    signal,
-  });
+    },
+    signal
+  );
 
   const payload = await res.json().catch(() => null);
   if (!res.ok) {
@@ -193,18 +202,17 @@ async function analyzeStream({ baseUrl, fen, depths, timeoutMs, clientSessionId,
     Accept: 'text/event-stream',
     'X-Client-Session-Id': sessionId,
   }, { licenseKey, installId, scanId });
-  const res = await fetch(url, {
-    method: 'POST',
+  const res = await postWithLegacyScanHeaderFallback(
+    url,
     headers,
-    body: JSON.stringify({
+    {
       fen,
       depths,
       clientSessionId: sessionId,
-      ...(scanId ? { scanId } : {}),
       ...(timeoutMs ? { timeoutMs } : {}),
-    }),
-    signal,
-  });
+    },
+    signal
+  );
 
   if (!res.ok) {
     const errPayload = await res.json().catch(() => null);
@@ -649,6 +657,24 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     const baseUrl = normalizeBaseUrl(msg.baseUrl);
     fetch(`${baseUrl}/v1/cloud/capabilities`, { headers: { Accept: 'application/json' } })
       .then(async (res) => {
+        if (res.status === 404) {
+          const healthRes = await fetch(`${baseUrl}/health`, { headers: { Accept: 'application/json' } });
+          const healthPayload = await healthRes.json().catch(() => null);
+          sendResponse({
+            ok: healthRes.ok,
+            status: healthRes.status,
+            payload: healthRes.ok
+              ? {
+                  success: true,
+                  ready: Boolean(healthPayload?.ready),
+                  legacyServer: true,
+                  maxDepths: { free: 15, temporary: 7, premium: 20 },
+                }
+              : healthPayload,
+            extensionId: chrome.runtime?.id || '',
+          });
+          return;
+        }
         const payload = await res.json().catch(() => null);
         sendResponse({
           ok: res.ok,
