@@ -53,6 +53,7 @@ export async function POST(req: NextRequest) {
       feature?: unknown;
       charge?: unknown;
       installId?: unknown;
+      scanId?: unknown;
     } | null;
 
     if (!body || typeof body !== 'object') {
@@ -68,12 +69,20 @@ export async function POST(req: NextRequest) {
       (typeof body.installId === 'string' ? body.installId : '') ||
       req.headers.get('x-install-id') ||
       '';
+    const scanId =
+      (typeof body.scanId === 'string' ? body.scanId : '') ||
+      req.headers.get('x-scan-id') ||
+      '';
     const feature: EngineFeature =
       body.feature === 'soft-mistakes'
         ? 'soft-mistakes'
         : body.feature === 'sac-finder'
           ? 'sac-finder'
-          : 'analyze';
+          : body.feature === 'move-lab'
+            ? 'move-lab'
+            : body.feature === 'class-lab'
+              ? 'class-lab'
+              : 'analyze';
     const charge = body.charge !== false;
     const requestedMaxDepth =
       typeof body.requestedMaxDepth === 'number' && Number.isFinite(body.requestedMaxDepth)
@@ -87,6 +96,7 @@ export async function POST(req: NextRequest) {
       feature,
       charge,
       installId,
+      scanId,
     });
 
     return NextResponse.json(result, { status: result.status });

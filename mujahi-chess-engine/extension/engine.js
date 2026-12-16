@@ -244,10 +244,89 @@ function getMujahiProvider() {
     }
     return mujahiProvider;
 }
+const CLOUD_FEATURE_KEYS = ['arrows', 'softMistakes', 'sacFinder', 'moveLab', 'classLab'];
+function getCloudConfig() {
+    const ch = window.chessHelper?.cloud;
+    let enabled = false;
+    const features = {};
+    try {
+        enabled = ch ? Boolean(ch.enabled) : localStorage.getItem('ch_cloud_enabled') === 'true';
+        for (const k of CLOUD_FEATURE_KEYS) {
+            features[k] = ch?.features ? Boolean(ch.features[k]) : localStorage.getItem(`ch_cloud_${k}`) === 'true';
+        }
+    } catch (_) {
+        enabled = Boolean(ch?.enabled);
+        for (const k of CLOUD_FEATURE_KEYS) features[k] = Boolean(ch?.features?.[k]);
+    }
+    return { enabled, features };
+}
+function shouldUseCloudFor(feature) {
+    if (getEngineProvider() === 'mujahi') return true;
+    const cloud = getCloudConfig();
+    return Boolean(cloud.enabled && cloud.features?.[feature]);
+}
+function createCloudScanId(prefix = 'scan') {
+    const rand = Math.random().toString(36).slice(2, 8);
+    return `${prefix}_${Date.now().toString(36)}_${rand}`;
+}
+function isTerminalCloudError(err) {
+    if (!err) return false;
+    if (err.name === 'AbortError') return true;
+    const code = String(err.code || '');
+    const status = Number(err.status) || 0;
+    if (['ACCESS_DISABLED', 'INVALID_FEN', 'MOVES_EXHAUSTED', 'LICENSE_KEY_REQUIRED', 'INVALID_KEY', 'DEPTH_LOCKED', 'INVALID_MOVE', 'INVALID_DEPTH', 'INVALID_RANGE', 'INVALID_COUNT', 'CORS_FORBIDDEN'].includes(code)) {
+        return true;
+    }
+    return status === 400 || status === 401 || status === 403 || status === 404;
+}
+function sleepWithAbort(ms, signal) {
+    if (ms <= 0) return Promise.resolve();
+    return new Promise((resolve, reject) => {
+        if (signal?.aborted) { reject(localEngineAbortError()); return; }
+        let timer = null;
+        const onAbort = () => {
+            if (timer !== null) clearTimeout(timer);
+            reject(localEngineAbortError());
+        };
+        timer = setTimeout(() => {
+            signal?.removeEventListener('abort', onAbort);
+            resolve();
+        }, ms);
+        signal?.addEventListener('abort', onAbort, { once: true });
+    });
+}
+async function runCloudWithRetry(feature, fn, { maxAttempts = 3, signal = null, onAttempt = null } = {}) {
+    let lastErr = null;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        if (signal?.aborted) throw localEngineAbortError();
+        if (typeof onAttempt === 'function') onAttempt(attempt, maxAttempts, lastErr);
+        try {
+            const result = await fn(attempt);
+            hasShownMujahiError = false;
+            return result;
+        } catch (err) {
+            if (signal?.aborted || err?.name === 'AbortError') throw err;
+            lastErr = err;
+            if (isTerminalCloudError(err) || attempt >= maxAttempts) {
+                throw err;
+            }
+            const backoffMs = attempt === 1 ? 650 : 1250;
+            log(`MUJAHI Cloud ${feature} attempt ${attempt}/${maxAttempts} failed (${err?.message || 'transient'}); retrying in ${backoffMs}ms`);
+            await sleepWithAbort(backoffMs, signal);
+        }
+    }
+    throw lastErr || new Error('MUJAHI Cloud request failed.');
+}
+function getAllowedCloudDepthCap() {
+    if (hasPremiumAccess()) return 20;
+    if (getActiveLicenseKey()) return 7;
+    return 15;
+}
 function warmMujahiKey(licenseKey = null, force = false) {
     try {
         const provider = getEngineProvider();
-        if (provider !== 'mujahi' && !force) return;
+        const cloud = getCloudConfig();
+        if (provider !== 'mujahi' && !cloud.enabled && !force) return;
         const adapter = getMujahiProvider();
         adapter?.warmLicenseKey?.(licenseKey || getActiveLicenseKey(), { force });
     } catch (_) {}
@@ -274,6 +353,16 @@ function syncQuotaFromMujahi(quota) {
     try {
         if (quota.isPremium || quota.unlimited || getActiveLicenseKey() === 'UNLIMITED') {
             localStorage.setItem('ch_is_premium', 'true');
+        } else if (quota.tier === 'free') {
+            localStorage.setItem('ch_is_premium', 'false');
+            if (typeof quota.movesRemain === 'number' && Number.isFinite(quota.movesRemain)) {
+                const remain = Math.max(0, Math.min(200, Math.floor(quota.movesRemain)));
+                const used = 200 - remain;
+                localStorage.setItem('ch_move_count', String(used));
+                if (used >= 200 && !(parseInt(localStorage.getItem('ch_cooldown_start') || '0', 10) > 0)) {
+                    localStorage.setItem('ch_cooldown_start', String(Date.now()));
+                }
+            }
         } else {
             localStorage.setItem('ch_is_premium', 'false');
             if (typeof quota.movesRemain === 'number' && Number.isFinite(quota.movesRemain)) {
@@ -281,6 +370,32 @@ function syncQuotaFromMujahi(quota) {
             }
         }
         updateMoveUI();
+    } catch (_) {}
+}
+function recordCloudToolMoveUsage(quota = null) {
+    if (quota && typeof quota === 'object' && (quota.isPremium || quota.unlimited || typeof quota.movesRemain === 'number')) {
+        syncQuotaFromMujahi(quota);
+        return;
+    }
+    if (hasPremiumAccess() || isAccessBlocked()) return;
+    try {
+        const activeKey = getActiveLicenseKey();
+        if (activeKey) {
+            const bonus = parseInt(localStorage.getItem('ch_bonus_moves') || '0', 10);
+            if (bonus > 0) {
+                localStorage.setItem('ch_bonus_moves', String(bonus - 1));
+                updateMoveUI();
+                return;
+            }
+        }
+        const count = parseInt(localStorage.getItem('ch_move_count') || '0', 10);
+        if (count < 200) {
+            const nextCount = count + 1;
+            localStorage.setItem('ch_move_count', String(nextCount));
+            if (nextCount >= 200) localStorage.setItem('ch_cooldown_start', String(Date.now()));
+            updateMoveUI();
+        }
+        syncInstallProfile(1, false);
     } catch (_) {}
 }
 function testMujahiHealth() {
@@ -299,6 +414,42 @@ function testMujahiHealth() {
             resolve(res || { ok: false, status: 0, error: 'No response from MV3 background worker.' });
         });
     });
+}
+function testMujahiCloudCapabilities() {
+    const baseUrl = getMujahiBaseUrl();
+    return new Promise((resolve) => {
+        if (typeof chrome === 'undefined' || !chrome.runtime?.sendMessage) {
+            resolve({ ok: false, status: 0, error: 'Chrome extension runtime bridge unavailable. Reload page.' });
+            return;
+        }
+        chrome.runtime.sendMessage({ type: 'MUJAHI_CLOUD_CAPABILITIES', baseUrl }, (res) => {
+            const lastErr = chrome.runtime.lastError;
+            if (lastErr) {
+                resolve({ ok: false, status: 0, error: lastErr.message });
+                return;
+            }
+            resolve(res || { ok: false, status: 0, error: 'No response from MV3 background worker.' });
+        });
+    });
+}
+function onCloudConfigChanged() {
+    fenCache.clear();
+    engineInFlight.clear();
+    softMistakesCache.clear();
+    sacFinderCache.clear();
+    moveLabCache.clear();
+    classLabCache.clear();
+    const cloud = getCloudConfig();
+    if (cloud.enabled) {
+        hasShownMujahiError = false;
+        warmMujahiKey(null, true);
+    }
+    if (activeAnalysisController) activeAnalysisController.abort();
+    activeAnalysisController = new AbortController();
+    analysisGeneration++;
+    activeAnalysisFen = '';
+    lastProcessedFen = '';
+    setTimeout(() => scheduleTurnCheck(), 0);
 }
 function handleMujahiError(error) {
     const code = error?.code || '';
@@ -421,7 +572,7 @@ function rejectLocalEngineLineWaiters(error) {
 function failLocalEngine(error) {
     const incoming = error instanceof Error ? error : new Error(String(error || 'Unknown local engine error'));
     const isGenericNotRunning = /Stockfish worker is not running/i.test(incoming.message);
-    if (!localEngineFailure || !isGenericNotRunning) {
+    if (!incoming.recoverableDisconnect && (!localEngineFailure || !isGenericNotRunning)) {
         localEngineFailure = incoming;
     }
     if (localEngineHostTimer) { clearTimeout(localEngineHostTimer); localEngineHostTimer = null; }
@@ -429,14 +580,57 @@ function failLocalEngine(error) {
     if (localEngineHostReject) {
         const reject = localEngineHostReject;
         localEngineHostResolve = localEngineHostReject = null;
-        reject(localEngineFailure);
+        reject(incoming);
     }
-    rejectLocalEngineLineWaiters(localEngineFailure);
-    if (localEngineActiveSearch) finishLocalWasmSearch(localEngineActiveSearch, null, localEngineFailure);
-    log(`Local Stockfish error: ${localEngineFailure.message}`);
-    if (getEngineProvider() === 'wasm' && !localEngineSuppressModal && !hasShownLocalEngineError && window.showCustomModal) {
+    rejectLocalEngineLineWaiters(incoming);
+    if (localEngineActiveSearch) finishLocalWasmSearch(localEngineActiveSearch, null, incoming);
+    log(`Local Stockfish error: ${incoming.message}`);
+    if (!incoming.recoverableDisconnect && getEngineProvider() === 'wasm' && !localEngineSuppressModal && !hasShownLocalEngineError && window.showCustomModal) {
         hasShownLocalEngineError = true;
-        window.showCustomModal('Local Stockfish unavailable', `${localEngineFailure.message} Check the two Stockfish 19 Lite files in the extension/engine folder, or switch back to Hosted API in Settings.`);
+        window.showCustomModal('Local Stockfish unavailable', `${incoming.message} Check the two Stockfish 19 Lite files in the extension/engine folder, or switch back to Hosted API in Settings.`);
+    }
+}
+let localEngineKeepaliveTimer = null;
+function updateLocalEngineKeepalive() {
+    const active = Boolean(localEngineActiveSearch || localEngineSearchQueue.length);
+    if (active && localEnginePort && !localEngineKeepaliveTimer) {
+        localEngineKeepaliveTimer = setInterval(() => {
+            if (!localEnginePort || (!localEngineActiveSearch && !localEngineSearchQueue.length)) {
+                updateLocalEngineKeepalive();
+                return;
+            }
+            try { localEnginePost({ type: 'ping' }); } catch (_) {}
+        }, 15000);
+    } else if ((!active || !localEnginePort) && localEngineKeepaliveTimer) {
+        clearInterval(localEngineKeepaliveTimer);
+        localEngineKeepaliveTimer = null;
+    }
+}
+function isRecoverableLocalWasmError(err) {
+    if (!err || err.name === 'AbortError') return false;
+    if (err.recoverableDisconnect) return true;
+    const msg = String(err.message || '');
+    if (/context invalidated|not valid WebAssembly|placeholder/i.test(msg)) return false;
+    return /disconnected|port closed|worker is not running|not available|timed out waiting/i.test(msg);
+}
+async function runLocalWasmTaskWithRecovery(taskFn, signal = null) {
+    if (signal?.aborted) throw localEngineAbortError();
+    if (localEngineFailure && !/context invalidated|not valid WebAssembly|placeholder/i.test(localEngineFailure.message || '')) {
+        resetLocalEngineRuntime({ terminate: false, error: localEngineAbortError() });
+    }
+    const prevSuppress = localEngineSuppressModal;
+    localEngineSuppressModal = true;
+    try {
+        return await taskFn();
+    } catch (err) {
+        if (signal?.aborted || !isRecoverableLocalWasmError(err)) throw err;
+        log(`Recovering local WASM via extension iframe after disconnect: ${err.message}`);
+        resetLocalEngineRuntime({ terminate: false, error: localEngineAbortError() });
+        await ensureLocalEngineHost({ preferIframe: true });
+        if (signal?.aborted) throw localEngineAbortError();
+        return await taskFn();
+    } finally {
+        localEngineSuppressModal = prevSuppress;
     }
 }
 function startIframeLocalEngineHost() {
@@ -448,6 +642,7 @@ function startIframeLocalEngineHost() {
         try { localEnginePort.disconnect(); } catch (_) {}
         localEnginePort = null;
     }
+    updateLocalEngineKeepalive();
     if (localEngineFrame) {
         localEngineFrame.remove();
         localEngineFrame = null;
@@ -465,6 +660,7 @@ function startIframeLocalEngineHost() {
 }
 function processLocalEngineHostPayload(data) {
     if (!data || data.channel !== LOCAL_ENGINE_CHANNEL) return;
+    if (data.type === 'pong') return;
     if (data.type === 'ready') {
         localEngineHostReady = true;
         localEngineFailure = null;
@@ -501,9 +697,9 @@ function handleLocalEngineHostMessage(event) {
 }
 window.addEventListener('message', handleLocalEngineHostMessage);
 
-function ensureLocalEngineHost() {
+function ensureLocalEngineHost({ preferIframe = false } = {}) {
     if (localEngineFailure) return Promise.reject(localEngineFailure);
-    if (localEngineHostReady && (localEnginePort || localEngineFrame?.isConnected)) return Promise.resolve(true);
+    if (localEngineHostReady && ((!preferIframe && localEnginePort) || localEngineFrame?.isConnected)) return Promise.resolve(true);
     if (localEngineHostPromise) return localEngineHostPromise;
     if (typeof chrome === 'undefined' || !chrome.runtime?.getURL) return Promise.reject(new Error('This browser does not expose the extension runtime required by local WASM mode.'));
 
@@ -512,10 +708,11 @@ function ensureLocalEngineHost() {
         localEngineHostReject = reject;
         localEngineHostTimer = setTimeout(() => failLocalEngine(new Error(`Could not load ${LOCAL_ENGINE_HOST_PATH}. Check that the engine host files are present in the extension package.`)), 20000);
 
-        if (typeof chrome.runtime?.connect === 'function') {
+        if (!preferIframe && typeof chrome.runtime?.connect === 'function') {
             try {
                 const port = chrome.runtime.connect({ name: 'local-stockfish-client' });
                 localEnginePort = port;
+                updateLocalEngineKeepalive();
                 if (localEnginePortTimer) clearTimeout(localEnginePortTimer);
                 // If an offscreen document was suspended by mobile/idle policies and doesn't answer within 2.5s,
                 // fall back immediately to the inline extension iframe instead of hanging for 20s.
@@ -533,25 +730,30 @@ function ensureLocalEngineHost() {
                 port.onDisconnect.addListener(() => {
                     if (localEnginePort !== port) return;
                     localEnginePort = null;
+                    updateLocalEngineKeepalive();
                     if (localEnginePortTimer) { clearTimeout(localEnginePortTimer); localEnginePortTimer = null; }
                     const errMsg = chrome.runtime.lastError?.message || '';
+                    if (/context invalidated/i.test(errMsg)) {
+                        failLocalEngine(new Error('Extension was reloaded — refresh this Chess.com tab once.'));
+                        return;
+                    }
                     if (!localEngineHostReady && !localEngineFrame) {
-                        if (/context invalidated/i.test(errMsg)) {
-                            failLocalEngine(new Error('Extension was reloaded — refresh this Chess.com tab once.'));
-                        } else {
-                            startIframeLocalEngineHost();
-                        }
+                        startIframeLocalEngineHost();
                         return;
                     }
                     if (localEngineHostReady) {
                         localEngineHostReady = false;
+                        localEngineHostPromise = null;
                         localEngineUciPromise = null;
-                        failLocalEngine(new Error(errMsg || 'Stockfish background port disconnected. Click Find or retry to restart.'));
+                        const discErr = new Error(errMsg || 'Stockfish background port disconnected.');
+                        discErr.recoverableDisconnect = true;
+                        failLocalEngine(discErr);
                     }
                 });
                 return;
             } catch (_) {
                 localEnginePort = null;
+                updateLocalEngineKeepalive();
             }
         }
 
@@ -689,6 +891,7 @@ function finishLocalWasmSearch(job, moveOrPayload, error = null) {
     }
     if (localEngineActiveSearch === job) localEngineActiveSearch = null;
     if (!job.isMultiPv && localWasmSearches.get(job.fen) === job) localWasmSearches.delete(job.fen);
+    updateLocalEngineKeepalive();
     Promise.resolve().then(pumpLocalWasmQueue);
 }
 function handleLocalWasmLine(job, line) {
@@ -743,7 +946,10 @@ function handleLocalWasmLine(job, line) {
     }
 }
 async function pumpLocalWasmQueue() {
-    if (localEngineActiveSearch || !localEngineSearchQueue.length) return;
+    if (localEngineActiveSearch || !localEngineSearchQueue.length) {
+        updateLocalEngineKeepalive();
+        return;
+    }
     const job = localEngineSearchQueue.shift();
     if (!job || job.finished) { Promise.resolve().then(pumpLocalWasmQueue); return; }
     if (!job.waiters.length) {
@@ -752,6 +958,7 @@ async function pumpLocalWasmQueue() {
         return;
     }
     localEngineActiveSearch = job;
+    updateLocalEngineKeepalive();
     try {
         await initializeLocalEngine();
         if (localEngineActiveSearch !== job || job.finished) return;
@@ -814,7 +1021,7 @@ function runLocalWasmMultiPv(fen, { depth = 7, multiPv = 24, searchMoves = null,
         Promise.resolve().then(pumpLocalWasmQueue);
     });
 }
-function fetchLocalWasmBestMove(fen, depth, signal, cacheKey) {
+function fetchLocalWasmBestMoveOnce(fen, depth, signal, cacheKey) {
     if (signal?.aborted) return Promise.resolve(null);
     if (localEngineFailure) return Promise.reject(localEngineFailure);
     return new Promise((resolve, reject) => {
@@ -857,6 +1064,18 @@ function fetchLocalWasmBestMove(fen, depth, signal, cacheKey) {
             try { localEnginePost({ type: 'command', command: 'stop' }); } catch (_) {}
         }
     });
+}
+async function fetchLocalWasmBestMove(fen, depth, signal, cacheKey) {
+    if (signal?.aborted) return null;
+    try {
+        return await runLocalWasmTaskWithRecovery(
+            () => fetchLocalWasmBestMoveOnce(fen, depth, signal, cacheKey),
+            signal
+        );
+    } catch (err) {
+        if (err?.name === 'AbortError' || signal?.aborted) return null;
+        throw err;
+    }
 }
 
 const START_BOARD_PLACEMENT = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR';
@@ -948,7 +1167,7 @@ function updateMoveUI() {
     }
 }
 
-function checkFreemiumLimit() {
+function checkFreemiumLimit({ reserveBonus = true } = {}) {
     if (isAccessBlocked()) return false;
     const isPremium = hasPremiumAccess();
     if (isPremium) return true;
@@ -956,7 +1175,10 @@ function checkFreemiumLimit() {
     let bonus = parseInt(localStorage.getItem('ch_bonus_moves') || '0');
     const cooldownStart = parseInt(localStorage.getItem('ch_cooldown_start') || '0');
     const now = Date.now();
-    if (count >= 200 && bonus > 0) { localStorage.setItem('ch_bonus_moves', bonus - 1); return true; }
+    if (count >= 200 && bonus > 0) {
+        if (reserveBonus) localStorage.setItem('ch_bonus_moves', bonus - 1);
+        return true;
+    }
     if (count >= 200) {
         if (cooldownStart === 0) localStorage.setItem('ch_cooldown_start', now.toString());
         if (window.showCustomModal && !hasShownExhaustModal) {
@@ -976,9 +1198,10 @@ async function recordMoveUsage() {
     const activeKey = getActiveLicenseKey() || localStorage.getItem('ch_active_key');
     const count = parseInt(localStorage.getItem('ch_move_count') || '0');
     const installId = getInstallId();
+    const usingCloudArrows = shouldUseCloudFor('arrows');
     // When using MUJAHI Cloud Stockfish, Render atomically verifies & deducts moves server-side
     // via /api/internal/authorize-engine and syncs remaining quota back via analysis.quota.
-    if (!isPremium && activeKey && getEngineProvider() !== 'mujahi') {
+    if (!isPremium && activeKey && !usingCloudArrows) {
         try {
             let status = 0;
             let data = null;
@@ -1014,7 +1237,7 @@ async function recordMoveUsage() {
             }
         } catch (e) { console.error("Sync failed", e); }
         syncInstallProfile(1, false);
-    } else if (getEngineProvider() !== 'mujahi') {
+    } else if (!usingCloudArrows) {
         syncInstallProfile(1, false);
     }
     if (isPremium) return;
@@ -1546,7 +1769,7 @@ function syncSoftMistakesForFen(fen) {
     renderSoftMistakesState({ fen, status: 'Click Find for this turn', candidates: [], sourceLabel: '' });
 }
 
-function fetchMujahiSoftMistakes(fen, cfg, signal) {
+function fetchMujahiSoftMistakes(fen, cfg, signal, scanId = '') {
     const baseUrl = getMujahiBaseUrl();
     return new Promise((resolve, reject) => {
         if (signal?.aborted) { reject(localEngineAbortError()); return; }
@@ -1570,7 +1793,8 @@ function fetchMujahiSoftMistakes(fen, cfg, signal) {
             maxResults: cfg.maxResults,
             timeoutMs: 30000,
             licenseKey: getActiveLicenseKey(),
-            installId: getInstallId()
+            installId: getInstallId(),
+            ...(scanId ? { scanId } : {})
         }, (res) => {
             signal?.removeEventListener('abort', onAbort);
             if (settled || signal?.aborted) return;
@@ -1625,16 +1849,7 @@ async function runLocalWasmSoftMistakes(fen, cfg, signal) {
 }
 
 async function runLocalWasmSoftMistakesWithRetry(fen, cfg, signal) {
-    if (localEngineFailure) {
-        resetLocalEngineRuntime({ terminate: true, error: localEngineAbortError() });
-    }
-    const prevSuppress = localEngineSuppressModal;
-    localEngineSuppressModal = true;
-    try {
-        return await runLocalWasmSoftMistakes(fen, cfg, signal);
-    } finally {
-        localEngineSuppressModal = prevSuppress;
-    }
+    return runLocalWasmTaskWithRecovery(() => runLocalWasmSoftMistakes(fen, cfg, signal), signal);
 }
 
 async function findSoftMistakes() {
@@ -1652,62 +1867,78 @@ async function findSoftMistakes() {
     window.clearArrow?.('softMistake');
 
     const provider = getEngineProvider();
-    const cacheKey = `${provider}|${fen}|${cfg.minDropCp}|${cfg.maxDropCp}|${cfg.maxResults}`;
+    const useCloud = shouldUseCloudFor('softMistakes');
+    const cacheKey = `${useCloud ? 'cloud' : provider}|${fen}|${cfg.minDropCp}|${cfg.maxDropCp}|${cfg.maxResults}`;
     const cached = softMistakesCache.get(cacheKey);
     if (cached) {
         renderSoftMistakesState({ fen, ...cached });
         return;
     }
 
+    if (useCloud && !checkFreemiumLimit({ reserveBonus: false })) {
+        return;
+    }
+
     if (softMistakesController) softMistakesController.abort();
     const controller = new AbortController();
     softMistakesController = controller;
-    renderSoftMistakesState({ fen, loading: true, status: 'Scanning 2-stage moves…', candidates: [], sourceLabel: '' });
+    renderSoftMistakesState({
+        fen,
+        loading: true,
+        status: useCloud ? 'Scanning Cloud (1/3)…' : 'Scanning 2-stage moves…',
+        candidates: [],
+        sourceLabel: ''
+    });
 
     try {
         let result = null;
-        if (provider === 'mujahi') {
+        if (useCloud) {
+            const scanId = createCloudScanId('sm');
             try {
-                const payload = await fetchMujahiSoftMistakes(fen, cfg, controller.signal);
+                const payload = await runCloudWithRetry(
+                    'soft-mistakes',
+                    () => fetchMujahiSoftMistakes(fen, cfg, controller.signal, scanId),
+                    {
+                        maxAttempts: 3,
+                        signal: controller.signal,
+                        onAttempt: (attempt) => {
+                            if (attempt > 1 && getFEN() === fen) {
+                                renderSoftMistakesState({
+                                    fen,
+                                    loading: true,
+                                    status: `Retrying Cloud (${attempt}/3)…`,
+                                    candidates: [],
+                                    sourceLabel: ''
+                                });
+                            }
+                        }
+                    }
+                );
+                recordCloudToolMoveUsage(payload?.quota);
                 result = {
                     candidates: Array.isArray(payload?.candidates) ? payload.candidates : [],
                     reason: payload?.reason || 'ok',
-                    sourceLabel: 'MUJAHI SF19'
+                    sourceLabel: 'Cloud SF19'
                 };
             } catch (apiErr) {
                 if (apiErr?.name === 'AbortError' || controller.signal.aborted) return;
-                if (['LICENSE_KEY_REQUIRED', 'INVALID_KEY', 'MOVES_EXHAUSTED', 'ACCESS_DISABLED'].includes(apiErr?.code)) {
+                if (isTerminalCloudError(apiErr)) {
                     handleMujahiError(apiErr);
                     throw apiErr;
                 }
-                // Fallback transparently to bundled Stockfish 19 Lite WASM if Render doesn't have the new route yet
-                try {
-                    result = await runLocalWasmSoftMistakesWithRetry(fen, cfg, controller.signal);
-                } catch (wasmErr) {
-                    if (wasmErr?.name === 'AbortError' || controller.signal.aborted) return;
-                    throw wasmErr;
+                if (getFEN() === fen) {
+                    renderSoftMistakesState({
+                        fen,
+                        loading: true,
+                        status: 'Cloud failed (3/3) — falling back to Local WASM…',
+                        candidates: [],
+                        sourceLabel: ''
+                    });
                 }
-            }
-        } else if (provider === 'wasm') {
-            result = await runLocalWasmSoftMistakesWithRetry(fen, cfg, controller.signal);
-        } else {
-            try {
                 result = await runLocalWasmSoftMistakesWithRetry(fen, cfg, controller.signal);
-            } catch (wasmErr) {
-                if (wasmErr?.name === 'AbortError' || controller.signal.aborted) return;
-                try {
-                    const payload = await fetchMujahiSoftMistakes(fen, cfg, controller.signal);
-                    result = {
-                        candidates: Array.isArray(payload?.candidates) ? payload.candidates : [],
-                        reason: payload?.reason || 'ok',
-                        sourceLabel: 'MUJAHI SF19'
-                    };
-                } catch (apiErr) {
-                    if (apiErr?.name === 'AbortError' || controller.signal.aborted) return;
-                    // Preserve the clear Local WASM diagnostic when Hosted API fallback also lacks the route.
-                    throw wasmErr;
-                }
             }
+        } else {
+            result = await runLocalWasmSoftMistakesWithRetry(fen, cfg, controller.signal);
         }
 
         if (controller.signal.aborted || getFEN() !== fen) return;
@@ -2783,7 +3014,7 @@ function syncSacFinderForFen(fen) {
     renderSacFinderState({ fen, status: 'Click Find for this turn', candidates: [], sourceLabel: '' });
 }
 
-function fetchMujahiSacFinder(fen, cfg, signal) {
+function fetchMujahiSacFinder(fen, cfg, signal, scanId = '') {
     const baseUrl = getMujahiBaseUrl();
     return new Promise((resolve, reject) => {
         if (signal?.aborted) { reject(localEngineAbortError()); return; }
@@ -2807,9 +3038,10 @@ function fetchMujahiSacFinder(fen, cfg, signal) {
             minAdvantageCp: cfg.minAdvantageCp,
             maxResults: cfg.maxResults,
             trapCheck: Boolean(cfg.trapCheck),
-            timeoutMs: 30000,
+            timeoutMs: 60000,
             licenseKey: getActiveLicenseKey(),
-            installId: getInstallId()
+            installId: getInstallId(),
+            ...(scanId ? { scanId } : {})
         }, (res) => {
             signal?.removeEventListener('abort', onAbort);
             if (settled || signal?.aborted) return;
@@ -2944,16 +3176,7 @@ async function runLocalWasmSacFinder(fen, cfg, signal) {
 }
 
 async function runLocalWasmSacFinderWithRetry(fen, cfg, signal) {
-    if (localEngineFailure) {
-        resetLocalEngineRuntime({ terminate: true, error: localEngineAbortError() });
-    }
-    const prevSuppress = localEngineSuppressModal;
-    localEngineSuppressModal = true;
-    try {
-        return await runLocalWasmSacFinder(fen, cfg, signal);
-    } finally {
-        localEngineSuppressModal = prevSuppress;
-    }
+    return runLocalWasmTaskWithRecovery(() => runLocalWasmSacFinder(fen, cfg, signal), signal);
 }
 
 async function findSacFinder() {
@@ -2971,62 +3194,78 @@ async function findSacFinder() {
     window.clearArrow?.('sacFinder');
 
     const provider = getEngineProvider();
-    const cacheKey = `${provider}|${fen}|${cfg.mode}|${cfg.maxDropCp}|${cfg.minAdvantageCp}|${cfg.maxResults}|${Boolean(cfg.trapCheck)}`;
+    const useCloud = shouldUseCloudFor('sacFinder');
+    const cacheKey = `${useCloud ? 'cloud' : provider}|${fen}|${cfg.mode}|${cfg.maxDropCp}|${cfg.minAdvantageCp}|${cfg.maxResults}|${Boolean(cfg.trapCheck)}`;
     const cached = sacFinderCache.get(cacheKey);
     if (cached) {
         renderSacFinderState({ fen, ...cached });
         return;
     }
 
+    if (useCloud && !checkFreemiumLimit({ reserveBonus: false })) {
+        return;
+    }
+
     if (sacFinderController) sacFinderController.abort();
     const controller = new AbortController();
     sacFinderController = controller;
-    renderSacFinderState({ fen, loading: true, status: 'Scanning sacrifices…', candidates: [], sourceLabel: '' });
+    renderSacFinderState({
+        fen,
+        loading: true,
+        status: useCloud ? 'Scanning Cloud (1/3)…' : 'Scanning sacrifices…',
+        candidates: [],
+        sourceLabel: ''
+    });
 
     try {
         let result = null;
-        if (provider === 'mujahi') {
+        if (useCloud) {
+            const scanId = createCloudScanId('sac');
             try {
-                const payload = await fetchMujahiSacFinder(fen, cfg, controller.signal);
+                const payload = await runCloudWithRetry(
+                    'sac-finder',
+                    () => fetchMujahiSacFinder(fen, cfg, controller.signal, scanId),
+                    {
+                        maxAttempts: 3,
+                        signal: controller.signal,
+                        onAttempt: (attempt) => {
+                            if (attempt > 1 && getFEN() === fen) {
+                                renderSacFinderState({
+                                    fen,
+                                    loading: true,
+                                    status: `Retrying Cloud (${attempt}/3)…`,
+                                    candidates: [],
+                                    sourceLabel: ''
+                                });
+                            }
+                        }
+                    }
+                );
+                recordCloudToolMoveUsage(payload?.quota);
                 result = {
                     candidates: Array.isArray(payload?.candidates) ? payload.candidates : [],
                     reason: payload?.reason || 'ok',
-                    sourceLabel: 'MUJAHI SF19'
+                    sourceLabel: 'Cloud SF19'
                 };
             } catch (apiErr) {
                 if (apiErr?.name === 'AbortError' || controller.signal.aborted) return;
-                if (['LICENSE_KEY_REQUIRED', 'INVALID_KEY', 'MOVES_EXHAUSTED', 'ACCESS_DISABLED'].includes(apiErr?.code)) {
+                if (isTerminalCloudError(apiErr)) {
                     handleMujahiError(apiErr);
                     throw apiErr;
                 }
-                try {
-                    result = await runLocalWasmSacFinderWithRetry(fen, cfg, controller.signal);
-                } catch (wasmErr) {
-                    if (wasmErr?.name === 'AbortError' || controller.signal.aborted) return;
-                    throw wasmErr;
+                if (getFEN() === fen) {
+                    renderSacFinderState({
+                        fen,
+                        loading: true,
+                        status: 'Cloud failed (3/3) — falling back to Local WASM…',
+                        candidates: [],
+                        sourceLabel: ''
+                    });
                 }
+                result = await runLocalWasmSacFinderWithRetry(fen, cfg, controller.signal);
             }
         } else {
-            try {
-                result = await runLocalWasmSacFinderWithRetry(fen, cfg, controller.signal);
-            } catch (wasmErr) {
-                if (wasmErr?.name === 'AbortError' || controller.signal.aborted) return;
-                if (provider !== 'wasm') {
-                    try {
-                        const payload = await fetchMujahiSacFinder(fen, cfg, controller.signal);
-                        result = {
-                            candidates: Array.isArray(payload?.candidates) ? payload.candidates : [],
-                            reason: payload?.reason || 'ok',
-                            sourceLabel: 'MUJAHI SF19'
-                        };
-                    } catch (apiErr) {
-                        if (apiErr?.name === 'AbortError' || controller.signal.aborted) return;
-                        throw wasmErr;
-                    }
-                } else {
-                    throw wasmErr;
-                }
-            }
+            result = await runLocalWasmSacFinderWithRetry(fen, cfg, controller.signal);
         }
 
         if (controller.signal.aborted || getFEN() !== fen) return;
@@ -3382,7 +3621,7 @@ function syncMoveLabForFen(fen) {
     });
 }
 
-function fetchMujahiMoveLab(fen, uci, depth, signal) {
+function fetchMujahiMoveLab(fen, uci, depth, signal, scanId = '') {
     const baseUrl = getMujahiBaseUrl();
     return new Promise((resolve, reject) => {
         if (signal?.aborted) { reject(localEngineAbortError()); return; }
@@ -3405,7 +3644,8 @@ function fetchMujahiMoveLab(fen, uci, depth, signal) {
             depth,
             timeoutMs: 45000,
             licenseKey: getActiveLicenseKey(),
-            installId: getInstallId()
+            installId: getInstallId(),
+            ...(scanId ? { scanId } : {})
         }, (res) => {
             signal?.removeEventListener('abort', onAbort);
             if (settled || signal?.aborted) return;
@@ -3491,16 +3731,7 @@ async function runLocalWasmMoveLab(fen, resolved, depth, signal) {
 }
 
 async function runLocalWasmMoveLabWithRetry(fen, resolved, depth, signal) {
-    if (localEngineFailure) {
-        resetLocalEngineRuntime({ terminate: true, error: localEngineAbortError() });
-    }
-    const prevSuppress = localEngineSuppressModal;
-    localEngineSuppressModal = true;
-    try {
-        return await runLocalWasmMoveLab(fen, resolved, depth, signal);
-    } finally {
-        localEngineSuppressModal = prevSuppress;
-    }
+    return runLocalWasmTaskWithRecovery(() => runLocalWasmMoveLab(fen, resolved, depth, signal), signal);
 }
 
 async function runHostedMoveLab(fen, resolved, depth, signal) {
@@ -3610,10 +3841,16 @@ async function analyzeMoveLab(rawInput) {
     }
 
     const provider = getEngineProvider();
-    const cacheKey = `${provider}|${fen}|${resolved.uci}|${cfg.depth}`;
+    const useCloud = shouldUseCloudFor('moveLab');
+    const cloudDepth = useCloud ? Math.min(cfg.depth, getAllowedCloudDepthCap()) : cfg.depth;
+    const cacheKey = `${useCloud ? 'cloud' : provider}|${fen}|${resolved.uci}|${cloudDepth}`;
     const cached = moveLabCache.get(cacheKey);
     if (cached) {
         renderMoveLabState({ fen, ...cached });
+        return;
+    }
+
+    if (useCloud && !checkFreemiumLimit({ reserveBonus: false })) {
         return;
     }
 
@@ -3624,16 +3861,37 @@ async function analyzeMoveLab(rawInput) {
         fen,
         loading: true,
         isError: false,
-        status: `Analyzing ${resolved.san} @ D${cfg.depth}…`,
+        status: useCloud ? `Analyzing ${resolved.san} · Cloud (1/3)…` : `Analyzing ${resolved.san} @ D${cfg.depth}…`,
         result: null,
         sourceLabel: ''
     });
 
     try {
         let out = null;
-        if (provider === 'mujahi') {
+        if (useCloud) {
+            const scanId = createCloudScanId('ml');
             try {
-                const payload = await fetchMujahiMoveLab(fen, resolved.uci, cfg.depth, controller.signal);
+                const payload = await runCloudWithRetry(
+                    'move-lab',
+                    () => fetchMujahiMoveLab(fen, resolved.uci, cloudDepth, controller.signal, scanId),
+                    {
+                        maxAttempts: 3,
+                        signal: controller.signal,
+                        onAttempt: (attempt) => {
+                            if (attempt > 1 && getFEN() === fen) {
+                                renderMoveLabState({
+                                    fen,
+                                    loading: true,
+                                    isError: false,
+                                    status: `Retrying Cloud (${attempt}/3)…`,
+                                    result: null,
+                                    sourceLabel: ''
+                                });
+                            }
+                        }
+                    }
+                );
+                recordCloudToolMoveUsage(payload?.quota);
                 out = {
                     found: payload?.found !== false,
                     move: payload?.move || resolved.uci,
@@ -3644,15 +3902,25 @@ async function analyzeMoveLab(rawInput) {
                     mate: payload?.mate ?? null,
                     evalLabel: payload?.evalLabel || formatMoveLabEvalLabel({ whiteCp: payload?.evalCp, whiteMate: payload?.mate }),
                     moverWinPercent: payload?.moverWinPercent ?? null,
-                    depth: Number(payload?.depth) || cfg.depth,
+                    depth: Number(payload?.depth) || cloudDepth,
                     pv: Array.isArray(payload?.pv) ? payload.pv : [resolved.uci],
-                    sourceLabel: 'MUJAHI SF19'
+                    sourceLabel: 'Cloud SF19'
                 };
             } catch (apiErr) {
                 if (apiErr?.name === 'AbortError' || controller.signal.aborted) return;
-                if (['LICENSE_KEY_REQUIRED', 'INVALID_KEY', 'MOVES_EXHAUSTED', 'ACCESS_DISABLED'].includes(apiErr?.code)) {
+                if (isTerminalCloudError(apiErr)) {
                     handleMujahiError(apiErr);
                     throw apiErr;
+                }
+                if (getFEN() === fen) {
+                    renderMoveLabState({
+                        fen,
+                        loading: true,
+                        isError: false,
+                        status: 'Cloud failed (3/3) — falling back to Local WASM…',
+                        result: null,
+                        sourceLabel: ''
+                    });
                 }
                 out = await runLocalWasmMoveLabWithRetry(fen, resolved, cfg.depth, controller.signal);
             }
@@ -4005,7 +4273,7 @@ function syncClassLabForFen(fen) {
     renderClassLabState({ fen, status: 'Click Scan for this turn (BETA)', candidates: [], sourceLabel: '' });
 }
 
-function fetchMujahiClassLab(fen, cfg, signal) {
+function fetchMujahiClassLab(fen, cfg, signal, scanId = '') {
     const baseUrl = getMujahiBaseUrl();
     return new Promise((resolve, reject) => {
         if (signal?.aborted) { reject(localEngineAbortError()); return; }
@@ -4026,9 +4294,10 @@ function fetchMujahiClassLab(fen, cfg, signal) {
             fen,
             depth: cfg.effectiveDepth,
             maxResults: cfg.maxResults,
-            timeoutMs: 45000,
+            timeoutMs: 90000,
             licenseKey: getActiveLicenseKey(),
-            installId: getInstallId()
+            installId: getInstallId(),
+            ...(scanId ? { scanId } : {})
         }, (res) => {
             signal?.removeEventListener('abort', onAbort);
             if (settled || signal?.aborted) return;
@@ -4394,16 +4663,7 @@ async function runLocalWasmClassLab(fen, cfg, signal) {
 }
 
 async function runLocalWasmClassLabWithRetry(fen, cfg, signal) {
-    if (localEngineFailure) {
-        resetLocalEngineRuntime({ terminate: true, error: localEngineAbortError() });
-    }
-    const prevSuppress = localEngineSuppressModal;
-    localEngineSuppressModal = true;
-    try {
-        return await runLocalWasmClassLab(fen, cfg, signal);
-    } finally {
-        localEngineSuppressModal = prevSuppress;
-    }
+    return runLocalWasmTaskWithRecovery(() => runLocalWasmClassLab(fen, cfg, signal), signal);
 }
 
 async function findClassLab() {
@@ -4422,10 +4682,16 @@ async function findClassLab() {
     window.clearArrow?.('classLabReply');
 
     const provider = getEngineProvider();
-    const cacheKey = `${provider}|${fen}|${cfg.effectiveDepth}|${cfg.maxResults}`;
+    const useCloud = shouldUseCloudFor('classLab');
+    const cloudDepth = useCloud ? Math.max(6, Math.min(cfg.effectiveDepth, getAllowedCloudDepthCap())) : cfg.effectiveDepth;
+    const cacheKey = `${useCloud ? 'cloud' : provider}|${fen}|${cloudDepth}|${cfg.maxResults}`;
     const cached = classLabCache.get(cacheKey);
     if (cached) {
         renderClassLabState({ fen, ...cached });
+        return;
+    }
+
+    if (useCloud && !checkFreemiumLimit({ reserveBonus: false })) {
         return;
     }
 
@@ -4435,48 +4701,65 @@ async function findClassLab() {
     renderClassLabState({
         fen,
         loading: true,
-        effectiveDepth: cfg.effectiveDepth,
-        status: `Scanning D${cfg.effectiveDepth} (BETA)…`,
+        effectiveDepth: useCloud ? cloudDepth : cfg.effectiveDepth,
+        status: useCloud ? `Scanning Cloud D${cloudDepth} (1/3)…` : `Scanning D${cfg.effectiveDepth} (BETA)…`,
         candidates: [],
         sourceLabel: ''
     });
 
     try {
         let result = null;
-        if (provider === 'mujahi') {
+        if (useCloud) {
+            const scanId = createCloudScanId('cl');
+            const cloudCfg = { ...cfg, effectiveDepth: cloudDepth };
             try {
-                const payload = await fetchMujahiClassLab(fen, cfg, controller.signal);
+                const payload = await runCloudWithRetry(
+                    'class-lab',
+                    () => fetchMujahiClassLab(fen, cloudCfg, controller.signal, scanId),
+                    {
+                        maxAttempts: 3,
+                        signal: controller.signal,
+                        onAttempt: (attempt) => {
+                            if (attempt > 1 && getFEN() === fen) {
+                                renderClassLabState({
+                                    fen,
+                                    loading: true,
+                                    effectiveDepth: cloudDepth,
+                                    status: `Retrying Cloud D${cloudDepth} (${attempt}/3)…`,
+                                    candidates: [],
+                                    sourceLabel: ''
+                                });
+                            }
+                        }
+                    }
+                );
+                recordCloudToolMoveUsage(payload?.quota);
                 result = {
                     candidates: enrichClassLabCandidatesWithSan(fen, payload?.candidates),
-                    effectiveDepth: Number(payload?.effectiveDepth) || cfg.effectiveDepth,
+                    effectiveDepth: Number(payload?.effectiveDepth) || cloudDepth,
                     reason: payload?.reason || 'ok',
-                    sourceLabel: 'MUJAHI SF19'
+                    sourceLabel: 'Cloud SF19'
                 };
             } catch (apiErr) {
                 if (apiErr?.name === 'AbortError' || controller.signal.aborted) return;
-                if (['LICENSE_KEY_REQUIRED', 'INVALID_KEY', 'MOVES_EXHAUSTED', 'ACCESS_DISABLED'].includes(apiErr?.code)) {
+                if (isTerminalCloudError(apiErr)) {
                     handleMujahiError(apiErr);
                     throw apiErr;
+                }
+                if (getFEN() === fen) {
+                    renderClassLabState({
+                        fen,
+                        loading: true,
+                        effectiveDepth: cfg.effectiveDepth,
+                        status: 'Cloud failed (3/3) — falling back to Local WASM…',
+                        candidates: [],
+                        sourceLabel: ''
+                    });
                 }
                 result = await runLocalWasmClassLabWithRetry(fen, cfg, controller.signal);
             }
         } else {
-            try {
-                result = await runLocalWasmClassLabWithRetry(fen, cfg, controller.signal);
-            } catch (wasmErr) {
-                if (wasmErr?.name === 'AbortError' || controller.signal.aborted) return;
-                if (provider !== 'wasm') {
-                    const payload = await fetchMujahiClassLab(fen, cfg, controller.signal);
-                    result = {
-                        candidates: enrichClassLabCandidatesWithSan(fen, payload?.candidates),
-                        effectiveDepth: Number(payload?.effectiveDepth) || cfg.effectiveDepth,
-                        reason: payload?.reason || 'ok',
-                        sourceLabel: 'MUJAHI SF19'
-                    };
-                } else {
-                    throw wasmErr;
-                }
-            }
+            result = await runLocalWasmClassLabWithRetry(fen, cfg, controller.signal);
         }
 
         if (controller.signal.aborted || getFEN() !== fen) return;
@@ -4504,10 +4787,13 @@ async function findClassLab() {
     }
 }
 
-async function fetchEngineBestMove(fen, depth, signal = null) {
+async function fetchEngineBestMove(fen, depth, signal = null, { scanId = '' } = {}) {
     if (isAccessBlocked()) return false;
     const provider = getEngineProvider();
-    const cacheKey = `${provider}|${fen}|${depth}`;
+    const useCloud = shouldUseCloudFor('arrows');
+    const effectiveMode = useCloud ? 'mujahi' : provider;
+    const cloudDepth = useCloud ? Math.min(Number(depth) || 10, getAllowedCloudDepthCap()) : depth;
+    const cacheKey = `${effectiveMode}|${fen}|${cloudDepth}`;
     if (fenCache.has(cacheKey)) {
         const cachedAnalysis = engineAnalysisCache.get(fen);
         if (cachedAnalysis) handleSuperModeEngineAnalysis(fen, cachedAnalysis);
@@ -4515,27 +4801,29 @@ async function fetchEngineBestMove(fen, depth, signal = null) {
     }
     if (engineInFlight.has(cacheKey)) return engineInFlight.get(cacheKey);
     const request = (async () => {
-        if (provider === 'wasm') {
-            return await fetchLocalWasmBestMove(fen, depth, signal, cacheKey);
-        }
-        if (provider === 'mujahi') {
+        if (useCloud) {
             const adapter = getMujahiProvider();
             if (!adapter) {
                 return handleMujahiError(new Error('MUJAHI provider adapter failed to load. Reload the extension in chrome://extensions.'));
             }
+            const turnScanId = scanId || createCloudScanId('arr');
             try {
-                const move = await adapter.fetchBestMove(fen, depth, signal, (analysis) => {
-                    hasShownMujahiError = false;
-                    if (analysis?.quota) syncQuotaFromMujahi(analysis.quota);
-                    const prior = engineAnalysisCache.get(fen);
-                    if (!prior || analysis.depth >= (prior.depth || 0)) {
-                        setBoundedCache(engineAnalysisCache, fen, analysis, 120);
-                    }
-                    handleSuperModeEngineAnalysis(fen, analysis);
-                    if (analysis.move) {
-                        setBoundedCache(fenCache, `mujahi|${fen}|${analysis.depth}`, analysis.move);
-                    }
-                });
+                const move = await runCloudWithRetry(
+                    'arrows',
+                    () => adapter.fetchBestMove(fen, cloudDepth, signal, (analysis) => {
+                        hasShownMujahiError = false;
+                        if (analysis?.quota) syncQuotaFromMujahi(analysis.quota);
+                        const prior = engineAnalysisCache.get(fen);
+                        if (!prior || analysis.depth >= (prior.depth || 0)) {
+                            setBoundedCache(engineAnalysisCache, fen, analysis, 120);
+                        }
+                        handleSuperModeEngineAnalysis(fen, analysis);
+                        if (analysis.move) {
+                            setBoundedCache(fenCache, `mujahi|${fen}|${analysis.depth}`, analysis.move);
+                        }
+                    }, { scanId: turnScanId }),
+                    { maxAttempts: 3, signal }
+                );
                 if (move) {
                     hasShownMujahiError = false;
                     setBoundedCache(fenCache, cacheKey, move);
@@ -4543,8 +4831,24 @@ async function fetchEngineBestMove(fen, depth, signal = null) {
                 return move;
             } catch (err) {
                 if (err?.name === 'AbortError' || signal?.aborted) return null;
+                if (isTerminalCloudError(err)) {
+                    return handleMujahiError(err);
+                }
+                log(`Cloud arrows failed after 3 attempts; falling back to Local WASM (${err?.message || 'transient'})`);
+                try {
+                    const fallbackMove = await fetchLocalWasmBestMove(fen, depth, signal, `wasm|${fen}|${depth}`);
+                    if (fallbackMove) {
+                        setBoundedCache(fenCache, cacheKey, fallbackMove);
+                        return fallbackMove;
+                    }
+                } catch (wasmErr) {
+                    if (wasmErr?.name === 'AbortError' || signal?.aborted) return null;
+                }
                 return handleMujahiError(err);
             }
+        }
+        if (provider === 'wasm') {
+            return await fetchLocalWasmBestMove(fen, depth, signal, cacheKey);
         }
         const url = `https://stockfish.online/api/s/v2.php?fen=${encodeURIComponent(fen)}&depth=${depth}`;
         const data = await fetchJsonWithRetry(url, signal ? { signal } : {}, `Stockfish API depth ${depth}`);
@@ -4613,6 +4917,7 @@ function resetLocalEngineRuntime({ terminate = true, error = localEngineAbortErr
     localEngineHostPromise = null;
     localEngineUciPromise = null;
     localEngineFailure = null;
+    updateLocalEngineKeepalive();
 }
 
 function setEngineProvider(provider) {
@@ -5696,18 +6001,19 @@ async function checkTurnAndPlay() {
     }
 
     // Launch each enabled source independently. A slow depth never blocks a newer FEN.
-    const jobs = engineKeys.map(key => ({ key, run: () => fetchEngineBestMove(fen, arrows[key].depth, controller.signal) }));
-    if (addSuperEvalJob) jobs.push({ key: 'superEval', run: () => fetchEngineBestMove(fen, arrows.d10?.depth || 10, controller.signal) });
+    const turnArrowScanId = shouldUseCloudFor('arrows') ? createCloudScanId('arr') : '';
+    const jobs = engineKeys.map(key => ({ key, run: () => fetchEngineBestMove(fen, arrows[key].depth, controller.signal, { scanId: turnArrowScanId }) }));
+    if (addSuperEvalJob) jobs.push({ key: 'superEval', run: () => fetchEngineBestMove(fen, arrows.d10?.depth || 10, controller.signal, { scanId: turnArrowScanId }) });
 
-    // On MUJAHI API, if depthConsensus is enabled without a shallow depth arrow, request D5 in the same batched search at zero extra search cost
-    if (engineEnabled && cfg.superModeEnabled && superFeatures.depthConsensus && getEngineProvider() === 'mujahi') {
+    // On MUJAHI Cloud, if depthConsensus is enabled without a shallow depth arrow, request D5 in the same batched search at zero extra search cost
+    if (engineEnabled && cfg.superModeEnabled && superFeatures.depthConsensus && shouldUseCloudFor('arrows')) {
         const hasShallow = jobs.some(j => j.key !== 'superEval' && Number(arrows[j.key]?.depth) <= 7);
         const hasDeep = jobs.some(j => j.key === 'superEval' ? (arrows.d10?.depth || 10) >= 8 : Number(arrows[j.key]?.depth) >= 8);
         if (!hasShallow && jobs.length) {
-            jobs.push({ key: 'superConsensus', run: () => fetchEngineBestMove(fen, 5, controller.signal) });
+            jobs.push({ key: 'superConsensus', run: () => fetchEngineBestMove(fen, 5, controller.signal, { scanId: turnArrowScanId }) });
         }
         if (!hasDeep && jobs.length) {
-            jobs.push({ key: 'superConsensusDeep', run: () => fetchEngineBestMove(fen, arrows.d15?.depth || 15, controller.signal) });
+            jobs.push({ key: 'superConsensusDeep', run: () => fetchEngineBestMove(fen, arrows.d15?.depth || 15, controller.signal, { scanId: turnArrowScanId }) });
         }
     }
 
@@ -5823,6 +6129,10 @@ window.chessHelperEngine = {
     setEngineProvider: setEngineProvider,
     getEngineProvider: getEngineProvider,
     testMujahiHealth: testMujahiHealth,
+    testMujahiCloudCapabilities: testMujahiCloudCapabilities,
+    onCloudConfigChanged: onCloudConfigChanged,
+    getCloudConfig: getCloudConfig,
+    shouldUseCloudFor: shouldUseCloudFor,
     warmMujahiKey: warmMujahiKey,
     getMyColor: getMyColor,
     refreshSuperMode: refreshSuperMode,

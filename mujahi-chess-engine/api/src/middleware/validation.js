@@ -8,6 +8,7 @@ const ALLOWED_ANALYZE_FIELDS = new Set([
   'depths',
   'clientSessionId',
   'timeoutMs',
+  'scanId',
 ]);
 
 class ValidationError extends Error {
@@ -190,6 +191,7 @@ const ALLOWED_SOFT_MISTAKE_FIELDS = new Set([
   'maxDropCp',
   'maxResults',
   'timeoutMs',
+  'scanId',
 ]);
 
 function validateSoftMistakesBody(config) {
@@ -259,6 +261,7 @@ const ALLOWED_SAC_FINDER_FIELDS = new Set([
   'maxResults',
   'trapCheck',
   'timeoutMs',
+  'scanId',
 ]);
 
 const SAC_FINDER_MODE_DEFAULTS = {
@@ -340,6 +343,7 @@ const ALLOWED_MOVE_LAB_FIELDS = new Set([
   'move',
   'depth',
   'timeoutMs',
+  'scanId',
 ]);
 
 function validateMoveLabBody(config) {
@@ -403,6 +407,7 @@ const ALLOWED_CLASS_LAB_FIELDS = new Set([
   'depth',
   'maxResults',
   'timeoutMs',
+  'scanId',
 ]);
 
 function validateClassLabBody(config) {

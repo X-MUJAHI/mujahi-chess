@@ -129,6 +129,10 @@
 
     function handleIncomingData(data) {
         if (!data || data.channel !== CHANNEL) return;
+        if (data.type === 'ping') {
+            notify('pong');
+            return;
+        }
         if (data.type === 'command') {
             if (failed || !worker) {
                 notify('error', {
@@ -157,18 +161,32 @@
             handleIncomingData(event.data);
         });
     } else if (typeof chrome !== 'undefined' && chrome.runtime?.connect) {
+        let reconnectAttempts = 0;
+        let reconnectTimer = null;
         const connectRuntimeHost = () => {
+            if (hostState === 'terminated') return;
+            if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
             try {
                 const port = chrome.runtime.connect({ name: 'local-stockfish-host' });
                 runtimePort = port;
+                reconnectAttempts = 0;
                 port.onMessage.addListener(handleIncomingData);
                 port.onDisconnect.addListener(() => {
                     if (runtimePort === port) runtimePort = null;
+                    if (hostState === 'terminated') return;
+                    reconnectAttempts++;
+                    const delay = Math.min(2500, 300 * reconnectAttempts);
+                    reconnectTimer = setTimeout(connectRuntimeHost, delay);
                 });
                 if (hostState === 'ready') notify('ready');
                 else if (hostState === 'error' && lastFailureMessage) notify('error', { message: lastFailureMessage });
             } catch (_) {
                 runtimePort = null;
+                if (hostState !== 'terminated') {
+                    reconnectAttempts++;
+                    const delay = Math.min(2500, 300 * reconnectAttempts);
+                    reconnectTimer = setTimeout(connectRuntimeHost, delay);
+                }
             }
         };
         connectRuntimeHost();

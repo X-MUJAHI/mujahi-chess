@@ -30,6 +30,8 @@ export interface UserProfileRecord {
   lastSeenAt: string;
   moveCount: number;
   movesRemain: number;
+  freeCloudWindowStartAt?: string;
+  freeCloudWindowMoves?: number;
   adminUpdatedAt?: string;
 }
 
@@ -73,16 +75,19 @@ const DEFAULT_STORE: StoreData = {
 
 const ENGINE_DEDUP_TTL_MS = 60_000;
 const TEMPORARY_MAX_DEPTH = 7;
+const FREE_CLOUD_MAX_DEPTH = 15;
+const FREE_CLOUD_WINDOW_MOVES = 200;
+const FREE_CLOUD_WINDOW_MS = 6 * 60 * 60 * 1000;
 const PREMIUM_MAX_DEPTH = 24;
 
-export type EngineFeature = 'analyze' | 'soft-mistakes' | 'sac-finder';
+export type EngineFeature = 'analyze' | 'soft-mistakes' | 'sac-finder' | 'move-lab' | 'class-lab';
 
 export interface EngineAuthorizationResult {
   authorized: boolean;
   status: number;
   code?: string;
   error?: string;
-  tier?: KeyTier;
+  tier?: KeyTier | 'free';
   isPremium?: boolean;
   moves_remain?: number | null;
   maxAllowedDepth?: number;
@@ -464,7 +469,14 @@ function isUserBlockedInStore(store: StoreData, installId: string | undefined): 
 function touchUserInStore(
   store: StoreData,
   installId: string | undefined,
-  opts: { activeKey?: string; tier?: UserProfileRecord['tier']; movesRemain?: number; incrementMoves?: number }
+  opts: {
+    activeKey?: string;
+    tier?: UserProfileRecord['tier'];
+    movesRemain?: number;
+    incrementMoves?: number;
+    freeCloudWindowStartAt?: string;
+    freeCloudWindowMoves?: number;
+  }
 ): void {
   if (!installId || !isValidInstallId(installId)) return;
   const cleanId = installId.trim();
@@ -485,6 +497,10 @@ function touchUserInStore(
       lastSeenAt: now,
       moveCount: inc,
       movesRemain: typeof opts.movesRemain === 'number' ? opts.movesRemain : -1,
+      ...(opts.freeCloudWindowStartAt ? { freeCloudWindowStartAt: opts.freeCloudWindowStartAt } : {}),
+      ...(typeof opts.freeCloudWindowMoves === 'number'
+        ? { freeCloudWindowMoves: opts.freeCloudWindowMoves }
+        : {}),
     });
   } else {
     const cur = store.users[idx];
@@ -495,6 +511,12 @@ function touchUserInStore(
       movesRemain: typeof opts.movesRemain === 'number' ? opts.movesRemain : cur.movesRemain,
       lastSeenAt: now,
       moveCount: cur.moveCount + inc,
+      ...(opts.freeCloudWindowStartAt !== undefined
+        ? { freeCloudWindowStartAt: opts.freeCloudWindowStartAt }
+        : {}),
+      ...(typeof opts.freeCloudWindowMoves === 'number'
+        ? { freeCloudWindowMoves: opts.freeCloudWindowMoves }
+        : {}),
     };
   }
 }
@@ -687,6 +709,7 @@ export async function authorizeEngineForKey(params: {
   feature?: EngineFeature;
   charge?: boolean;
   installId?: string;
+  scanId?: string;
 }): Promise<EngineAuthorizationResult> {
   const normalizedKey = typeof params.key === 'string' ? params.key.trim().toUpperCase() : '';
   const installId = typeof params.installId === 'string' ? params.installId.trim() : '';
@@ -696,8 +719,13 @@ export async function authorizeEngineForKey(params: {
       ? 'soft-mistakes'
       : params.feature === 'sac-finder'
         ? 'sac-finder'
-        : 'analyze';
+        : params.feature === 'move-lab'
+          ? 'move-lab'
+          : params.feature === 'class-lab'
+            ? 'class-lab'
+            : 'analyze';
   const cleanFen = typeof params.fen === 'string' ? params.fen.trim().slice(0, 128) : '';
+  const cleanScanId = typeof params.scanId === 'string' ? params.scanId.trim().slice(0, 64) : '';
   const requestedDepth =
     typeof params.requestedMaxDepth === 'number' && Number.isFinite(params.requestedMaxDepth)
       ? params.requestedMaxDepth
@@ -706,13 +734,125 @@ export async function authorizeEngineForKey(params: {
   return withStoreLock(async () => {
     const store = await loadStoreUnlocked();
 
-    // Enforce user access block BEFORE unlimited master key or license key checks
+    // Enforce user access block BEFORE unlimited master key, free Cloud, or license key checks
     if (isUserBlockedInStore(store, installId)) {
       return {
         authorized: false,
         status: 403,
         code: 'ACCESS_DISABLED',
         error: 'Extension access has been disabled by the administrator.',
+      };
+    }
+
+    // Keyless free 200-move Cloud quota path (authenticated by valid extension installId)
+    if (!normalizedKey) {
+      if (!isValidInstallId(installId)) {
+        return {
+          authorized: false,
+          status: 401,
+          code: 'LICENSE_KEY_REQUIRED',
+          error: 'A valid license key or install ID is required for Cloud analysis.',
+        };
+      }
+
+      const nowMs = Date.now();
+      const profile = store.users.find((u) => u.installId === installId);
+      const windowStartMs = profile?.freeCloudWindowStartAt
+        ? Date.parse(profile.freeCloudWindowStartAt) || 0
+        : 0;
+      const windowExpired = !windowStartMs || nowMs - windowStartMs >= FREE_CLOUD_WINDOW_MS;
+      const usedInWindow = windowExpired ? 0 : Math.max(0, profile?.freeCloudWindowMoves || 0);
+      const remainBefore = Math.max(0, FREE_CLOUD_WINDOW_MOVES - usedInWindow);
+
+      if (!shouldCharge) {
+        touchUserInStore(store, installId, {
+          activeKey: '',
+          tier: 'free',
+          movesRemain: remainBefore,
+          ...(windowExpired
+            ? { freeCloudWindowStartAt: new Date(nowMs).toISOString(), freeCloudWindowMoves: 0 }
+            : {}),
+        });
+        await persistStoreUnlocked(store);
+        return {
+          authorized: true,
+          status: 200,
+          tier: 'free',
+          isPremium: false,
+          moves_remain: remainBefore,
+          maxAllowedDepth: FREE_CLOUD_MAX_DEPTH,
+          charged: false,
+        };
+      }
+
+      const dedupMap = getEngineDedupMap();
+      if (dedupMap.size > 500) {
+        for (const [entryKey, expiresAt] of dedupMap.entries()) {
+          if (expiresAt <= nowMs) dedupMap.delete(entryKey);
+        }
+      }
+
+      const dedupKey = cleanScanId
+        ? `FREE:${installId}|scan|${cleanScanId}|${feature}`
+        : cleanFen
+          ? `FREE:${installId}|${cleanFen}|${feature}`
+          : '';
+      if (dedupKey) {
+        const expiresAt = dedupMap.get(dedupKey);
+        if (expiresAt && expiresAt > nowMs) {
+          return {
+            authorized: true,
+            status: 200,
+            tier: 'free',
+            isPremium: false,
+            moves_remain: remainBefore,
+            maxAllowedDepth: FREE_CLOUD_MAX_DEPTH,
+            charged: false,
+          };
+        }
+      }
+
+      if (remainBefore <= 0) {
+        return {
+          authorized: false,
+          status: 403,
+          code: 'MOVES_EXHAUSTED',
+          error: 'Free 200-move Cloud quota exhausted. Wait for cooldown or activate a license key.',
+          tier: 'free',
+          isPremium: false,
+          moves_remain: 0,
+          maxAllowedDepth: FREE_CLOUD_MAX_DEPTH,
+        };
+      }
+
+      const nextUsed = usedInWindow + 1;
+      const nextRemain = Math.max(0, FREE_CLOUD_WINDOW_MOVES - nextUsed);
+      const nextWindowStart = windowExpired
+        ? new Date(nowMs).toISOString()
+        : profile?.freeCloudWindowStartAt || new Date(nowMs).toISOString();
+
+      touchUserInStore(store, installId, {
+        activeKey: '',
+        tier: 'free',
+        movesRemain: nextRemain,
+        incrementMoves: 1,
+        freeCloudWindowStartAt: nextWindowStart,
+        freeCloudWindowMoves: nextUsed,
+      });
+      await persistStoreUnlocked(store);
+
+      if (dedupKey) {
+        dedupMap.set(dedupKey, nowMs + ENGINE_DEDUP_TTL_MS);
+      }
+
+      return {
+        authorized: true,
+        status: 200,
+        tier: 'free',
+        isPremium: false,
+        moves_remain: nextRemain,
+        maxAllowedDepth: FREE_CLOUD_MAX_DEPTH,
+        charged: true,
       };
     }
 
@@ -820,7 +960,11 @@ export async function authorizeEngineForKey(params: {
       }
     }
 
-    const dedupKey = cleanFen ? `${normalizedKey}|${cleanFen}|${feature}` : '';
+    const dedupKey = cleanScanId
+      ? `${normalizedKey}|scan|${cleanScanId}|${feature}`
+      : cleanFen
+        ? `${normalizedKey}|${cleanFen}|${feature}`
+        : '';
     if (dedupKey) {
       const expiresAt = dedupMap.get(dedupKey);
       if (expiresAt && expiresAt > nowMs) {

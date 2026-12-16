@@ -36,20 +36,27 @@ function buildApiError(status, payload, fallbackLabel) {
   return err;
 }
 
-async function analyzeJson({ baseUrl, fen, depths, timeoutMs, clientSessionId, licenseKey, installId, signal }) {
-  const sessionId = clientSessionId || getSessionId();
-  const url = `${normalizeBaseUrl(baseUrl)}/v1/analyze`;
-  const headers = {
-    'Content-Type': 'application/json',
-    Accept: 'application/json',
-    'X-Client-Session-Id': sessionId,
-  };
+function attachAuthHeaders(headers, { licenseKey, installId, scanId }) {
   if (typeof licenseKey === 'string' && licenseKey.trim()) {
     headers['X-License-Key'] = licenseKey.trim().toUpperCase();
   }
   if (typeof installId === 'string' && installId.trim()) {
     headers['X-Install-Id'] = installId.trim();
   }
+  if (typeof scanId === 'string' && scanId.trim()) {
+    headers['X-Scan-Id'] = scanId.trim();
+  }
+  return headers;
+}
+
+async function analyzeJson({ baseUrl, fen, depths, timeoutMs, clientSessionId, licenseKey, installId, scanId, signal }) {
+  const sessionId = clientSessionId || getSessionId();
+  const url = `${normalizeBaseUrl(baseUrl)}/v1/analyze`;
+  const headers = attachAuthHeaders({
+    'Content-Type': 'application/json',
+    Accept: 'application/json',
+    'X-Client-Session-Id': sessionId,
+  }, { licenseKey, installId, scanId });
   const res = await fetch(url, {
     method: 'POST',
     headers,
@@ -57,6 +64,7 @@ async function analyzeJson({ baseUrl, fen, depths, timeoutMs, clientSessionId, l
       fen,
       depths,
       clientSessionId: sessionId,
+      ...(scanId ? { scanId } : {}),
       ...(timeoutMs ? { timeoutMs } : {}),
     }),
     signal,
@@ -69,18 +77,12 @@ async function analyzeJson({ baseUrl, fen, depths, timeoutMs, clientSessionId, l
   return payload;
 }
 
-async function analyzeSoftMistakes({ baseUrl, fen, minDropCp, maxDropCp, maxResults, timeoutMs, licenseKey, installId, signal }) {
+async function analyzeSoftMistakes({ baseUrl, fen, minDropCp, maxDropCp, maxResults, timeoutMs, licenseKey, installId, scanId, signal }) {
   const url = `${normalizeBaseUrl(baseUrl)}/v1/analyze/soft-mistakes`;
-  const headers = {
+  const headers = attachAuthHeaders({
     'Content-Type': 'application/json',
     Accept: 'application/json',
-  };
-  if (typeof licenseKey === 'string' && licenseKey.trim()) {
-    headers['X-License-Key'] = licenseKey.trim().toUpperCase();
-  }
-  if (typeof installId === 'string' && installId.trim()) {
-    headers['X-Install-Id'] = installId.trim();
-  }
+  }, { licenseKey, installId, scanId });
   const res = await fetch(url, {
     method: 'POST',
     headers,
@@ -89,6 +91,7 @@ async function analyzeSoftMistakes({ baseUrl, fen, minDropCp, maxDropCp, maxResu
       minDropCp,
       maxDropCp,
       maxResults,
+      ...(scanId ? { scanId } : {}),
       ...(timeoutMs ? { timeoutMs } : {}),
     }),
     signal,
@@ -101,18 +104,12 @@ async function analyzeSoftMistakes({ baseUrl, fen, minDropCp, maxDropCp, maxResu
   return payload;
 }
 
-async function analyzeSacFinder({ baseUrl, fen, mode, maxDropCp, minAdvantageCp, maxResults, trapCheck, timeoutMs, licenseKey, installId, signal }) {
+async function analyzeSacFinder({ baseUrl, fen, mode, maxDropCp, minAdvantageCp, maxResults, trapCheck, timeoutMs, licenseKey, installId, scanId, signal }) {
   const url = `${normalizeBaseUrl(baseUrl)}/v1/analyze/sacrifices`;
-  const headers = {
+  const headers = attachAuthHeaders({
     'Content-Type': 'application/json',
     Accept: 'application/json',
-  };
-  if (typeof licenseKey === 'string' && licenseKey.trim()) {
-    headers['X-License-Key'] = licenseKey.trim().toUpperCase();
-  }
-  if (typeof installId === 'string' && installId.trim()) {
-    headers['X-Install-Id'] = installId.trim();
-  }
+  }, { licenseKey, installId, scanId });
   const res = await fetch(url, {
     method: 'POST',
     headers,
@@ -123,6 +120,7 @@ async function analyzeSacFinder({ baseUrl, fen, mode, maxDropCp, minAdvantageCp,
       minAdvantageCp,
       maxResults,
       ...(typeof trapCheck === 'boolean' ? { trapCheck } : {}),
+      ...(scanId ? { scanId } : {}),
       ...(timeoutMs ? { timeoutMs } : {}),
     }),
     signal,
@@ -135,18 +133,12 @@ async function analyzeSacFinder({ baseUrl, fen, mode, maxDropCp, minAdvantageCp,
   return payload;
 }
 
-async function analyzeMoveLab({ baseUrl, fen, move, depth, timeoutMs, licenseKey, installId, signal }) {
+async function analyzeMoveLab({ baseUrl, fen, move, depth, timeoutMs, licenseKey, installId, scanId, signal }) {
   const url = `${normalizeBaseUrl(baseUrl)}/v1/analyze/move`;
-  const headers = {
+  const headers = attachAuthHeaders({
     'Content-Type': 'application/json',
     Accept: 'application/json',
-  };
-  if (typeof licenseKey === 'string' && licenseKey.trim()) {
-    headers['X-License-Key'] = licenseKey.trim().toUpperCase();
-  }
-  if (typeof installId === 'string' && installId.trim()) {
-    headers['X-Install-Id'] = installId.trim();
-  }
+  }, { licenseKey, installId, scanId });
   const res = await fetch(url, {
     method: 'POST',
     headers,
@@ -154,6 +146,7 @@ async function analyzeMoveLab({ baseUrl, fen, move, depth, timeoutMs, licenseKey
       fen,
       move,
       ...(Number.isInteger(depth) ? { depth } : {}),
+      ...(scanId ? { scanId } : {}),
       ...(timeoutMs ? { timeoutMs } : {}),
     }),
     signal,
@@ -166,18 +159,12 @@ async function analyzeMoveLab({ baseUrl, fen, move, depth, timeoutMs, licenseKey
   return payload;
 }
 
-async function analyzeClassLab({ baseUrl, fen, depth, maxResults, timeoutMs, licenseKey, installId, signal }) {
+async function analyzeClassLab({ baseUrl, fen, depth, maxResults, timeoutMs, licenseKey, installId, scanId, signal }) {
   const url = `${normalizeBaseUrl(baseUrl)}/v1/analyze/classify`;
-  const headers = {
+  const headers = attachAuthHeaders({
     'Content-Type': 'application/json',
     Accept: 'application/json',
-  };
-  if (typeof licenseKey === 'string' && licenseKey.trim()) {
-    headers['X-License-Key'] = licenseKey.trim().toUpperCase();
-  }
-  if (typeof installId === 'string' && installId.trim()) {
-    headers['X-Install-Id'] = installId.trim();
-  }
+  }, { licenseKey, installId, scanId });
   const res = await fetch(url, {
     method: 'POST',
     headers,
@@ -185,6 +172,7 @@ async function analyzeClassLab({ baseUrl, fen, depth, maxResults, timeoutMs, lic
       fen,
       ...(Number.isInteger(depth) ? { depth } : {}),
       ...(Number.isInteger(maxResults) ? { maxResults } : {}),
+      ...(scanId ? { scanId } : {}),
       ...(timeoutMs ? { timeoutMs } : {}),
     }),
     signal,
@@ -197,20 +185,14 @@ async function analyzeClassLab({ baseUrl, fen, depth, maxResults, timeoutMs, lic
   return payload;
 }
 
-async function analyzeStream({ baseUrl, fen, depths, timeoutMs, clientSessionId, licenseKey, installId, signal, onEvent }) {
+async function analyzeStream({ baseUrl, fen, depths, timeoutMs, clientSessionId, licenseKey, installId, scanId, signal, onEvent }) {
   const sessionId = clientSessionId || getSessionId();
   const url = `${normalizeBaseUrl(baseUrl)}/v1/analyze/stream`;
-  const headers = {
+  const headers = attachAuthHeaders({
     'Content-Type': 'application/json',
     Accept: 'text/event-stream',
     'X-Client-Session-Id': sessionId,
-  };
-  if (typeof licenseKey === 'string' && licenseKey.trim()) {
-    headers['X-License-Key'] = licenseKey.trim().toUpperCase();
-  }
-  if (typeof installId === 'string' && installId.trim()) {
-    headers['X-Install-Id'] = installId.trim();
-  }
+  }, { licenseKey, installId, scanId });
   const res = await fetch(url, {
     method: 'POST',
     headers,
@@ -218,6 +200,7 @@ async function analyzeStream({ baseUrl, fen, depths, timeoutMs, clientSessionId,
       fen,
       depths,
       clientSessionId: sessionId,
+      ...(scanId ? { scanId } : {}),
       ...(timeoutMs ? { timeoutMs } : {}),
     }),
     signal,
@@ -451,6 +434,15 @@ chrome.runtime.onConnect.addListener((port) => {
 
     port.onMessage.addListener(async (msg) => {
       if (!msg || msg.channel !== LOCAL_STOCKFISH_CHANNEL) return;
+      if (msg.type === 'ping') {
+        try {
+          port.postMessage({ channel: LOCAL_STOCKFISH_CHANNEL, type: 'pong' });
+        } catch (_) {}
+        if (offscreenHostPort) {
+          try { offscreenHostPort.postMessage({ channel: LOCAL_STOCKFISH_CHANNEL, type: 'ping' }); } catch (_) {}
+        }
+        return;
+      }
       if (msg.type === 'terminate') {
         pendingStockfishHostMessages = [];
         if (offscreenHostPort) {
@@ -561,6 +553,7 @@ chrome.runtime.onConnect.addListener((port) => {
           clientSessionId: msg.clientSessionId,
           licenseKey: msg.licenseKey,
           installId: msg.installId,
+          scanId: msg.scanId,
           signal: controller.signal,
           onEvent: (event, data) => {
             safePost({ type: 'sse_event', requestId: msg.requestId, event, data });
@@ -652,6 +645,29 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     return true;
   }
 
+  if (msg.type === 'MUJAHI_CLOUD_CAPABILITIES') {
+    const baseUrl = normalizeBaseUrl(msg.baseUrl);
+    fetch(`${baseUrl}/v1/cloud/capabilities`, { headers: { Accept: 'application/json' } })
+      .then(async (res) => {
+        const payload = await res.json().catch(() => null);
+        sendResponse({
+          ok: res.ok,
+          status: res.status,
+          payload,
+          extensionId: chrome.runtime?.id || '',
+        });
+      })
+      .catch((err) => {
+        sendResponse({
+          ok: false,
+          status: 0,
+          error: err?.message || 'Capabilities request failed',
+          extensionId: chrome.runtime?.id || '',
+        });
+      });
+    return true;
+  }
+
   if (msg.type === 'MUJAHI_ANALYZE_JSON') {
     const controller = new AbortController();
     analyzeJson({
@@ -662,6 +678,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       clientSessionId: msg.clientSessionId,
       licenseKey: msg.licenseKey,
       installId: msg.installId,
+      scanId: msg.scanId,
       signal: controller.signal,
     })
       .then((payload) => sendResponse({ ok: true, payload }))
@@ -688,6 +705,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       timeoutMs: msg.timeoutMs,
       licenseKey: msg.licenseKey,
       installId: msg.installId,
+      scanId: msg.scanId,
       signal: controller.signal,
     })
       .then((payload) => sendResponse({ ok: true, payload }))
@@ -716,6 +734,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       timeoutMs: msg.timeoutMs,
       licenseKey: msg.licenseKey,
       installId: msg.installId,
+      scanId: msg.scanId,
       signal: controller.signal,
     })
       .then((payload) => sendResponse({ ok: true, payload }))
@@ -741,6 +760,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       timeoutMs: msg.timeoutMs,
       licenseKey: msg.licenseKey,
       installId: msg.installId,
+      scanId: msg.scanId,
       signal: controller.signal,
     })
       .then((payload) => sendResponse({ ok: true, payload }))
@@ -766,6 +786,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       timeoutMs: msg.timeoutMs,
       licenseKey: msg.licenseKey,
       installId: msg.installId,
+      scanId: msg.scanId,
       signal: controller.signal,
     })
       .then((payload) => sendResponse({ ok: true, payload }))
@@ -785,16 +806,14 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     const baseUrl = normalizeBaseUrl(msg.baseUrl);
     const licenseKey = typeof msg.licenseKey === 'string' ? msg.licenseKey.trim().toUpperCase() : '';
     const installId = typeof msg.installId === 'string' ? msg.installId.trim() : '';
-    if (!licenseKey || licenseKey === 'UNLIMITED') {
+    if ((!licenseKey && !installId) || licenseKey === 'UNLIMITED') {
       sendResponse({ ok: true, skipped: true });
       return false;
     }
-    const headers = {
+    const headers = attachAuthHeaders({
       'Content-Type': 'application/json',
       Accept: 'application/json',
-      'X-License-Key': licenseKey,
-    };
-    if (installId) headers['X-Install-Id'] = installId;
+    }, { licenseKey, installId });
     fetch(`${baseUrl}/v1/auth/warm`, {
       method: 'POST',
       headers,

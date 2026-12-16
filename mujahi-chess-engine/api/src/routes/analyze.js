@@ -41,11 +41,15 @@ function createAnalyzeRouter(engineManager, requestQueue, config, licenseAuth = 
     try {
       const { fen, sideToMove, requestedDepths, clientSessionId, timeoutMs } =
         req.validatedAnalysis;
+      const freeCap = req.engineAuth?.tier === 'free' && req.engineAuth?.maxAllowedDepth
+        ? req.engineAuth.maxAllowedDepth
+        : config.engine.maxDepth;
+      const effectiveDepths = [...new Set(requestedDepths.map((d) => Math.min(d, freeCap)))];
 
       const analysis = await requestQueue.enqueue({
         fen,
         sideToMove,
-        requestedDepths,
+        requestedDepths: effectiveDepths,
         clientSessionId,
         timeoutMs,
         signal: abortController.signal,
@@ -98,12 +102,16 @@ function createAnalyzeRouter(engineManager, requestQueue, config, licenseAuth = 
 
     const { fen, sideToMove, requestedDepths, clientSessionId, timeoutMs } =
       req.validatedAnalysis;
+    const freeCap = req.engineAuth?.tier === 'free' && req.engineAuth?.maxAllowedDepth
+      ? req.engineAuth.maxAllowedDepth
+      : config.engine.maxDepth;
+    const effectiveDepths = [...new Set(requestedDepths.map((d) => Math.min(d, freeCap)))];
 
     res.write(
       formatSseEvent('started', {
         fen,
         sideToMove,
-        depths: requestedDepths,
+        depths: effectiveDepths,
         clientSessionId,
       })
     );
@@ -112,7 +120,7 @@ function createAnalyzeRouter(engineManager, requestQueue, config, licenseAuth = 
       const analysis = await requestQueue.enqueue({
         fen,
         sideToMove,
-        requestedDepths,
+        requestedDepths: effectiveDepths,
         clientSessionId,
         timeoutMs,
         signal: abortController.signal,
@@ -269,8 +277,10 @@ function createAnalyzeRouter(engineManager, requestQueue, config, licenseAuth = 
         const stage2Depth = Math.min(12, config.engine.maxDepth, maxAllowed);
         const stage1Depth = Math.min(8, stage2Depth);
 
+        const scanTimeoutMs = Math.max(timeoutMs, Math.min(config.engine.maxTimeoutMs, 60000));
+
         const scan = await requestQueue.enqueueTask({
-          timeoutMs,
+          timeoutMs: scanTimeoutMs,
           signal: abortController.signal,
           task: ({ engineManager: em, timeoutMs: effectiveTimeout }) =>
             runSacFinderScan({
@@ -408,8 +418,10 @@ function createAnalyzeRouter(engineManager, requestQueue, config, licenseAuth = 
         const maxAllowed = req.engineAuth?.maxAllowedDepth || config.engine.maxDepth;
         const targetDepth = Math.max(6, Math.min(depth, config.engine.maxDepth, maxAllowed));
 
+        const scanTimeoutMs = Math.max(timeoutMs, Math.min(config.engine.maxTimeoutMs, 90000));
+
         const scan = await requestQueue.enqueueTask({
-          timeoutMs,
+          timeoutMs: scanTimeoutMs,
           signal: abortController.signal,
           task: ({ engineManager: em, timeoutMs: effectiveTimeout }) =>
             runClassLabScan({

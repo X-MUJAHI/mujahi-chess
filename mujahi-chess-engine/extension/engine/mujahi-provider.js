@@ -180,8 +180,9 @@
 
     warmLicenseKey(licenseKey = null, { force = false } = {}) {
       const key = String(licenseKey || this._resolveLicenseKey() || '').trim().toUpperCase();
-      if (!key || key === 'UNLIMITED') return;
-      const tag = `${this.baseUrl}|${key}`;
+      const installId = this._resolveInstallId();
+      if ((!key && !installId) || key === 'UNLIMITED') return;
+      const tag = `${this.baseUrl}|${key || `FREE:${installId}`}`;
       const now = Date.now();
       if (!force && this._lastWarmedKeyTag === tag && now - this._lastWarmedAt < 120_000) {
         return;
@@ -195,7 +196,7 @@
               type: 'MUJAHI_WARM_KEY',
               baseUrl: this.baseUrl,
               licenseKey: key,
-              installId: this._resolveInstallId(),
+              installId,
               force,
             },
             () => {
@@ -267,7 +268,7 @@
      * @param {(analysis: object) => void} [onNormalizedAnalysis]
      * @returns {Promise<string|null>} Best UCI move for requested depth
      */
-    fetchBestMove(fen, depth, signal = null, onNormalizedAnalysis = null) {
+    fetchBestMove(fen, depth, signal = null, onNormalizedAnalysis = null, { scanId = '' } = {}) {
       if (signal?.aborted) {
         return Promise.reject(makeAbortError('Aborted'));
       }
@@ -280,6 +281,7 @@
         if (!batch) {
           batch = {
             fen,
+            scanId: scanId || `arrows_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`,
             depths: new Set(),
             waiters: [],
             started: false,
@@ -297,6 +299,8 @@
             },
           };
           this.activeStreams.set(fen, batch);
+        } else if (scanId && !batch.scanId) {
+          batch.scanId = scanId;
         }
 
         const waiter = {
@@ -470,6 +474,7 @@
               clientSessionId: this.clientSessionId,
               licenseKey: this._resolveLicenseKey(),
               installId: this._resolveInstallId(),
+              ...(batch.scanId ? { scanId: batch.scanId } : {}),
             },
             (response) => {
               const lastErr = chrome.runtime.lastError;
@@ -598,6 +603,7 @@
             clientSessionId: this.clientSessionId,
             licenseKey: this._resolveLicenseKey(),
             installId: this._resolveInstallId(),
+            ...(batch.scanId ? { scanId: batch.scanId } : {}),
           });
         } catch {
           finishedCleanly = true;

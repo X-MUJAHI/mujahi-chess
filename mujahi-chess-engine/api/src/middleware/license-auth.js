@@ -31,6 +31,15 @@ function extractInstallId(req) {
   return INSTALL_ID_REGEX.test(clean) ? clean : '';
 }
 
+function extractScanId(req) {
+  const headerId = req.get('x-scan-id');
+  const bodyId = req.body && typeof req.body === 'object' ? req.body.scanId : '';
+  const raw = headerId || bodyId || '';
+  if (!raw) return '';
+  const clean = String(raw).trim().slice(0, 64);
+  return /^[A-Za-z0-9_.:-]+$/.test(clean) ? clean : '';
+}
+
 function sendAuthError(res, status, code, message, extra = {}) {
   return res.status(status).json({
     success: false,
@@ -186,25 +195,32 @@ function createLicenseMiddleware(config) {
     return entry;
   }
 
-  function markFenDedup(key, fen, feature, nowMs) {
-    if (!fen) return;
-    pruneMapIfNeeded(fenDedupCache, MAX_FEN_DEDUP_ENTRIES, nowMs, (exp, t) => exp <= t);
-    fenDedupCache.set(`${key}|${fen}|${feature}`, nowMs + FEN_DEDUP_TTL_MS);
+  function buildDedupKey(cacheKey, fen, feature, scanId) {
+    if (scanId) return `${cacheKey}|scan|${scanId}|${feature}`;
+    if (fen) return `${cacheKey}|${fen}|${feature}`;
+    return '';
   }
 
-  function isFenDeduplicated(key, fen, feature, nowMs) {
-    if (!fen) return false;
-    const dedupKey = `${key}|${fen}|${feature}`;
+  function markFenDedup(cacheKey, fen, feature, nowMs, scanId = '') {
+    const dedupKey = buildDedupKey(cacheKey, fen, feature, scanId);
+    if (!dedupKey) return;
+    pruneMapIfNeeded(fenDedupCache, MAX_FEN_DEDUP_ENTRIES, nowMs, (exp, t) => exp <= t);
+    fenDedupCache.set(dedupKey, nowMs + FEN_DEDUP_TTL_MS);
+  }
+
+  function isFenDeduplicated(cacheKey, fen, feature, nowMs, scanId = '') {
+    const dedupKey = buildDedupKey(cacheKey, fen, feature, scanId);
+    if (!dedupKey) return false;
     const exp = fenDedupCache.get(dedupKey);
     return Boolean(exp && exp > nowMs);
   }
 
-  function syncBackgroundAuthorize(key, payload) {
+  function syncBackgroundAuthorize(cacheKey, payload) {
     Promise.resolve(callKeyServerAuthorize(config.auth, payload))
       .then((result) => {
         if (!result) return;
         recordUserAccessResult(payload.installId, result);
-        const entry = licenseCache.get(key);
+        const entry = licenseCache.get(cacheKey);
         if (!entry) return;
         if (!result.authorized) {
           if (result.code === 'INVALID_KEY') {
@@ -231,8 +247,8 @@ function createLicenseMiddleware(config) {
       });
   }
 
-  function triggerBackgroundRefresh(key, installId = '') {
-    const mapKey = installId ? `${key}|${installId}` : key;
+  function triggerBackgroundRefresh(key, installId = '', cacheKey = key) {
+    const mapKey = installId ? `${cacheKey}|${installId}` : cacheKey;
     if (inFlightWarmups.has(mapKey)) return;
     const job = Promise.resolve(
       callKeyServerAuthorize(config.auth, {
@@ -246,14 +262,14 @@ function createLicenseMiddleware(config) {
         recordUserAccessResult(installId, result);
         const nowMs = Date.now();
         if (!result.authorized) {
-          const entry = licenseCache.get(key);
+          const entry = licenseCache.get(cacheKey);
           if (entry && result.code !== 'ACCESS_DISABLED') {
             if (result.code === 'INVALID_KEY') entry.revoked = true;
             if (result.code === 'MOVES_EXHAUSTED') entry.movesRemain = 0;
           }
           return;
         }
-        cacheAuthorizedKey(key, result, nowMs);
+        cacheAuthorizedKey(cacheKey, result, nowMs);
       })
       .catch(() => {})
       .finally(() => {
@@ -289,16 +305,18 @@ function createLicenseMiddleware(config) {
       }
 
       const key = extractLicenseKey(req);
-      if (!key) {
+      const scanId = extractScanId(req);
+
+      if (!key && !installId) {
         return sendAuthError(
           res,
           401,
           'LICENSE_KEY_REQUIRED',
-          'A valid Mujahi Chess license key is required for engine analysis.'
+          'A valid Mujahi Chess license key or extension install ID is required for Cloud analysis.'
         );
       }
 
-      if (!isValidKeyFormat(key)) {
+      if (key && !isValidKeyFormat(key)) {
         return sendAuthError(
           res,
           403,
@@ -331,7 +349,11 @@ function createLicenseMiddleware(config) {
           ? req.validatedSoftMistakes?.fen || ''
           : feature === 'sac-finder'
             ? req.validatedSacrifices?.fen || ''
-            : req.validatedAnalysis?.fen || '';
+            : feature === 'move-lab'
+              ? req.validatedMoveLab?.fen || ''
+              : feature === 'class-lab'
+                ? req.validatedClassLab?.fen || ''
+                : req.validatedAnalysis?.fen || '';
 
       const requestedDepths = req.validatedAnalysis?.requestedDepths;
       const requestedMaxDepth =
@@ -339,10 +361,12 @@ function createLicenseMiddleware(config) {
           ? Math.max(...requestedDepths)
           : undefined;
 
+      const isKeylessFree = !key;
+      const cacheKey = isKeylessFree ? `FREE:${installId}` : key;
       const cacheTtlMs = getCacheTtlMs();
-      const cached = cacheTtlMs > 0 ? licenseCache.get(key) : null;
+      const cached = cacheTtlMs > 0 ? licenseCache.get(cacheKey) : null;
 
-      // 0ms fast-path when license state is cached in RAM
+      // 0ms fast-path when license or free-install state is cached in RAM
       if (cached && cached.expiresAt > nowMs) {
         if (cached.revoked) {
           return sendAuthError(
@@ -354,6 +378,7 @@ function createLicenseMiddleware(config) {
         }
 
         if (
+          !isKeylessFree &&
           feature === 'analyze' &&
           requestedMaxDepth !== undefined &&
           requestedMaxDepth > cached.maxAllowedDepth
@@ -367,40 +392,43 @@ function createLicenseMiddleware(config) {
           );
         }
 
-        if (cached.tier === 'temporary') {
+        if (cached.tier === 'temporary' || cached.tier === 'free') {
           if ((cached.movesRemain ?? 0) <= 0) {
             return sendAuthError(
               res,
               403,
               'MOVES_EXHAUSTED',
-              'This temporary key has 0 moves remaining.',
+              cached.tier === 'free'
+                ? 'Free 200-move Cloud quota exhausted. Wait for cooldown or activate a license key.'
+                : 'This temporary key has 0 moves remaining.',
               { maxAllowedDepth: cached.maxAllowedDepth }
             );
           }
 
-          if (!isFenDeduplicated(key, fen, feature, nowMs)) {
+          if (!isFenDeduplicated(cacheKey, fen, feature, nowMs, scanId)) {
             cached.movesRemain = Math.max(0, (cached.movesRemain ?? 0) - 1);
-            markFenDedup(key, fen, feature, nowMs);
+            markFenDedup(cacheKey, fen, feature, nowMs, scanId);
             // Persist deduction asynchronously so Stockfish starts with 0ms delay
-            syncBackgroundAuthorize(key, {
+            syncBackgroundAuthorize(cacheKey, {
               key,
               fen,
               requestedMaxDepth,
               feature,
+              ...(scanId ? { scanId } : {}),
               ...(installId ? { installId } : {}),
             });
           } else if (nowMs > cached.staleAt) {
-            triggerBackgroundRefresh(key, installId);
+            triggerBackgroundRefresh(key, installId, cacheKey);
           }
         } else if (installId) {
           const lastCheck = userCheckTimestamps.get(installId) || 0;
           if (nowMs > cached.staleAt || nowMs - lastCheck > 45_000) {
             userCheckTimestamps.set(installId, nowMs);
-            triggerBackgroundRefresh(key, installId);
+            triggerBackgroundRefresh(key, installId, cacheKey);
           }
         } else if (nowMs > cached.staleAt) {
           // Stale-while-revalidate in background for Premium keys (0ms blocking delay)
-          triggerBackgroundRefresh(key, installId);
+          triggerBackgroundRefresh(key, installId, cacheKey);
         }
 
         attachQuota(req, res, buildEngineAuthPayload(cached, config));
@@ -414,6 +442,7 @@ function createLicenseMiddleware(config) {
           fen,
           requestedMaxDepth,
           feature,
+          ...(scanId ? { scanId } : {}),
           ...(installId ? { installId } : {}),
         });
 
@@ -422,11 +451,11 @@ function createLicenseMiddleware(config) {
         if (!authResult.authorized) {
           const denyStatus = Number.isInteger(authResult.status) ? authResult.status : 403;
           if (authResult.code === 'MOVES_EXHAUSTED' && cacheTtlMs > 0) {
-            licenseCache.set(key, {
-              tier: 'temporary',
+            licenseCache.set(cacheKey, {
+              tier: isKeylessFree ? 'free' : 'temporary',
               isPremium: false,
               movesRemain: 0,
-              maxAllowedDepth: authResult.maxAllowedDepth || 7,
+              maxAllowedDepth: authResult.maxAllowedDepth || (isKeylessFree ? 15 : 7),
               unlimited: false,
               revoked: false,
               staleAt: nowMs + 15_000,
@@ -444,8 +473,8 @@ function createLicenseMiddleware(config) {
           );
         }
 
-        cacheAuthorizedKey(key, authResult, nowMs);
-        markFenDedup(key, fen, feature, nowMs);
+        cacheAuthorizedKey(cacheKey, authResult, nowMs);
+        markFenDedup(cacheKey, fen, feature, nowMs, scanId);
         attachQuota(req, res, buildEngineAuthPayload(authResult, config));
         return next();
       } catch (err) {
@@ -476,15 +505,15 @@ function createLicenseMiddleware(config) {
     }
 
     const key = extractLicenseKey(req);
-    if (!key) {
+    if (!key && !installId) {
       return sendAuthError(
         res,
         401,
         'LICENSE_KEY_REQUIRED',
-        'A valid Mujahi Chess license key is required.'
+        'A valid Mujahi Chess license key or extension install ID is required.'
       );
     }
-    if (!isValidKeyFormat(key)) {
+    if (key && !isValidKeyFormat(key)) {
       return sendAuthError(
         res,
         403,
@@ -504,8 +533,10 @@ function createLicenseMiddleware(config) {
       return res.json({ success: true, warmed: true, cached: true, quota });
     }
 
+    const isKeylessFree = !key;
+    const cacheKey = isKeylessFree ? `FREE:${installId}` : key;
     const force = Boolean(req.body?.force || req.query?.force === '1');
-    const existing = licenseCache.get(key);
+    const existing = licenseCache.get(cacheKey);
     if (!force && existing && !existing.revoked && existing.expiresAt > nowMs) {
       return res.json({
         success: true,
@@ -515,7 +546,7 @@ function createLicenseMiddleware(config) {
       });
     }
 
-    const mapKey = installId ? `${key}|${installId}` : key;
+    const mapKey = installId ? `${cacheKey}|${installId}` : cacheKey;
     let checkPromise = inFlightWarmups.get(mapKey);
     if (!checkPromise || force) {
       checkPromise = Promise.resolve(
@@ -537,7 +568,7 @@ function createLicenseMiddleware(config) {
       recordUserAccessResult(installId, authResult);
       if (!authResult.authorized) {
         if (authResult.code !== 'ACCESS_DISABLED') {
-          licenseCache.delete(key);
+          licenseCache.delete(cacheKey);
         }
         const denyStatus = Number.isInteger(authResult.status) ? authResult.status : 403;
         return sendAuthError(
@@ -548,7 +579,7 @@ function createLicenseMiddleware(config) {
         );
       }
 
-      cacheAuthorizedKey(key, authResult, Date.now());
+      cacheAuthorizedKey(cacheKey, authResult, Date.now());
       const quota = buildEngineAuthPayload(authResult, config);
       if (typeof quota.movesRemain === 'number') {
         res.setHeader('X-Moves-Remaining', String(quota.movesRemain));

@@ -34,6 +34,17 @@ function normalizeEngineProvider(provider) {
     return 'api';
 }
 const _savedEngineProvider = normalizeEngineProvider(localStorage.getItem('ch_engine_provider'));
+const CLOUD_FEATURES = [
+    { key: 'arrows', label: 'Main Arrows & Eval' },
+    { key: 'softMistakes', label: 'Soft Mistakes' },
+    { key: 'sacFinder', label: 'SAC FINDER' },
+    { key: 'moveLab', label: 'MoveLab' },
+    { key: 'classLab', label: 'ClassLab BETA' }
+];
+const _savedCloudEnabled = localStorage.getItem('ch_cloud_enabled') === 'true';
+const _savedCloudFeatures = Object.fromEntries(
+    CLOUD_FEATURES.map(f => [f.key, localStorage.getItem(`ch_cloud_${f.key}`) === 'true'])
+);
 
 const SUPER_MODE_FEATURES = [
     { key: 'material', label: 'Material advantage', group: 'On-board overlays' },
@@ -83,6 +94,10 @@ window.chessHelper = {
     accessBlocked: localStorage.getItem('ch_access_blocked') === 'true',
     streamerProof: _savedStreamerProof,
     engineProvider: _savedEngineProvider,
+    cloud: {
+        enabled: _savedCloudEnabled,
+        features: { ..._savedCloudFeatures }
+    },
     superModeEnabled: localStorage.getItem('ch_supermode_enabled') === 'true',
     superModeFeatures: { ..._savedSuperModeFeatures },
     superModeOptions: {
@@ -572,6 +587,11 @@ input:checked+.ch-slider:before {
 .ch-engine-provider-option small { color:var(--ch-text-secondary); font-size:10px; line-height:1.45; }
 .ch-engine-provider-note { margin:10px 2px 2px; color:var(--ch-text-secondary); font-size:10px; line-height:1.5; }
 .ch-engine-provider-note code { color:#9dbcf0; font-size:10px; }
+
+.ch-cloud-options { margin-top:8px; }
+.ch-cloud-options[data-disabled="true"] { opacity:0.46; pointer-events:none; }
+.ch-cloud-status-row { display:flex; align-items:center; justify-content:space-between; gap:8px; margin:8px 2px 4px; }
+.ch-cloud-status-text { font-size:10px; color:var(--ch-text-secondary); min-width:0; }
 
 .ch-autoplay-source-group { padding-top:10px; border-top:1px solid rgba(255,255,255,.09); }
 .ch-autoplay-source-field { display:flex; align-items:center; justify-content:space-between; gap:10px; padding:9px 10px; border:1px solid rgba(130,174,245,.18); border-radius:10px; background:rgba(90,130,210,.07); color:var(--ch-text-primary); font-size:11px; }
@@ -1705,6 +1725,28 @@ function initUI() {
                 <button type="button" id="ch-btn-test-mujahi" class="ch-btn ch-btn-secondary" style="flex:0 0 auto; padding:5px 10px; font-size:10px; border-radius:8px;">Test MUJAHI</button>
             </div>
             <p class="ch-engine-provider-note">Switch anytime between Hosted API, MUJAHI API (progressive D5/D10/D15 SSE stream), or Local WASM (requires the two Stockfish files in <code>engine/</code>).</p>
+            <section class="ch-super-settings-group ch-autoplay-timing-group">
+                <div class="ch-super-settings-group-title">Cloud (MUJAHI Server)</div>
+                <label class="ch-autoplay-randomizer-toggle" for="ch-cloud-enabled">
+                    <input type="checkbox" id="ch-cloud-enabled" ${_savedCloudEnabled ? 'checked' : ''}>
+                    <span><strong>Enable Cloud routing</strong><small>Runs checked tools on MUJAHI Stockfish 19 · 3× retry then Local fallback</small></span>
+                </label>
+                <div class="ch-cloud-status-row">
+                    <span id="ch-cloud-status" class="ch-cloud-status-text">Cloud: checking tier…</span>
+                    <button type="button" id="ch-btn-test-cloud" class="ch-btn ch-btn-secondary" style="flex:0 0 auto; padding:4px 9px; font-size:10px; border-radius:8px;">Check Cloud</button>
+                </div>
+                <div class="ch-cloud-options" id="ch-cloud-options" data-disabled="${_savedCloudEnabled ? 'false' : 'true'}">
+                    <div class="ch-super-settings-grid">
+                        ${CLOUD_FEATURES.map(feature => `
+                            <label class="ch-super-feature-chip">
+                                <input type="checkbox" data-cloud-feature="${feature.key}" ${window.chessHelper.cloud.features[feature.key] ? 'checked' : ''}>
+                                <span>${feature.label}</span>
+                            </label>
+                        `).join('')}
+                    </div>
+                </div>
+                <p class="ch-autoplay-delay-note" id="ch-cloud-note">No extra key required (supports free 200-move pool up to D15 &amp; active keys). Counts 1 move per Cloud scan.</p>
+            </section>
             <section class="ch-super-settings-group ch-autoplay-source-group">
                 <div class="ch-super-settings-group-title">Auto-play move source</div>
                 <label class="ch-autoplay-source-field" for="ch-autoplay-arrow">
@@ -2038,10 +2080,106 @@ function setupButtonEvents() {
             updateStreamerBridgeBadge(res);
         });
     };
+    const cloudEnabledToggle = uiEl('ch-cloud-enabled');
+    const cloudOptionsEl = uiEl('ch-cloud-options');
+    const cloudStatusEl = uiEl('ch-cloud-status');
+    const cloudNoteEl = uiEl('ch-cloud-note');
+    const cloudTestBtn = uiEl('ch-btn-test-cloud');
+    const getCloudTierLabel = () => {
+        const isPremium = localStorage.getItem('ch_is_premium') === 'true' || localStorage.getItem('ch_active_key') === 'UNLIMITED';
+        const activeKey = String(localStorage.getItem('ch_active_key') || '').trim();
+        if (isPremium) return 'Premium · Max D20';
+        if (activeKey) {
+            const bonus = parseInt(localStorage.getItem('ch_bonus_moves') || '0', 10);
+            return `Temp Key (${bonus} moves) · Max D7`;
+        }
+        const used = parseInt(localStorage.getItem('ch_move_count') || '0', 10);
+        const remain = Math.max(0, 200 - used);
+        return `Free 200-move pool (${remain} left) · Max D15`;
+    };
+    const refreshCloudSettingsUI = () => {
+        const enabled = Boolean(window.chessHelper.cloud?.enabled);
+        if (cloudOptionsEl) cloudOptionsEl.dataset.disabled = String(!enabled);
+        if (cloudEnabledToggle) cloudEnabledToggle.checked = enabled;
+        const selectedCount = CLOUD_FEATURES.filter(f => Boolean(window.chessHelper.cloud?.features?.[f.key])).length;
+        if (cloudStatusEl && !cloudStatusEl.dataset.liveChecked) {
+            cloudStatusEl.style.color = enabled ? '#9dbcf0' : 'var(--ch-text-secondary)';
+            cloudStatusEl.textContent = enabled
+                ? `Cloud ON (${selectedCount} tool${selectedCount === 1 ? '' : 's'}) · ${getCloudTierLabel()}`
+                : `Cloud OFF · ${getCloudTierLabel()}`;
+        }
+        if (cloudNoteEl) {
+            cloudNoteEl.textContent = enabled && selectedCount === 0
+                ? 'Cloud is ON — check at least one tool above to route it to MUJAHI Stockfish 19.'
+                : 'No extra key required (supports free 200-move pool up to D15 & active keys). Counts 1 move per Cloud scan; retries 3× then falls back to Local WASM.';
+        }
+    };
+    const runCloudCapabilitiesCheck = async () => {
+        if (!cloudStatusEl) return;
+        cloudStatusEl.dataset.liveChecked = '1';
+        cloudStatusEl.style.color = 'var(--ch-text-secondary)';
+        cloudStatusEl.textContent = 'Checking MUJAHI Cloud...';
+        if (cloudTestBtn) cloudTestBtn.disabled = true;
+        try {
+            const res = window.chessHelperEngine?.testMujahiCloudCapabilities
+                ? await window.chessHelperEngine.testMujahiCloudCapabilities()
+                : await window.chessHelperEngine?.testMujahiHealth?.();
+            if (res?.ok && (res.payload?.ready || res.payload?.engine?.ready)) {
+                const maxFree = res.payload?.maxDepths?.free ?? 15;
+                const maxPrem = res.payload?.maxDepths?.premium ?? 20;
+                cloudStatusEl.style.color = '#4ade80';
+                cloudStatusEl.textContent = `Cloud online · ${getCloudTierLabel()} (Free D${maxFree} / Prem D${maxPrem})`;
+            } else {
+                cloudStatusEl.style.color = '#f87171';
+                cloudStatusEl.textContent = `Cloud offline (${res?.error || `HTTP ${res?.status || 0}`}) · Local fallback ready`;
+            }
+        } catch (err) {
+            cloudStatusEl.style.color = '#f87171';
+            cloudStatusEl.textContent = `Cloud check failed · Local fallback ready`;
+        } finally {
+            if (cloudTestBtn) cloudTestBtn.disabled = false;
+        }
+    };
+    if (cloudTestBtn) {
+        cloudTestBtn.addEventListener('click', runCloudCapabilitiesCheck, { signal });
+    }
+    if (cloudEnabledToggle) {
+        cloudEnabledToggle.addEventListener('change', (e) => {
+            const enabled = Boolean(e.target.checked);
+            window.chessHelper.cloud.enabled = enabled;
+            localStorage.setItem('ch_cloud_enabled', String(enabled));
+            if (cloudStatusEl) delete cloudStatusEl.dataset.liveChecked;
+            refreshCloudSettingsUI();
+            if (window.chessHelperEngine?.onCloudConfigChanged) {
+                window.chessHelperEngine.onCloudConfigChanged();
+            }
+            if (enabled) runCloudCapabilitiesCheck();
+        }, { signal });
+    }
+    engineSettingsOverlay.querySelectorAll('[data-cloud-feature]').forEach(input => {
+        input.addEventListener('change', (e) => {
+            const key = e.target.dataset.cloudFeature;
+            if (!key || !Object.prototype.hasOwnProperty.call(window.chessHelper.cloud.features, key)) return;
+            window.chessHelper.cloud.features[key] = Boolean(e.target.checked);
+            localStorage.setItem(`ch_cloud_${key}`, String(Boolean(e.target.checked)));
+            if (cloudStatusEl) delete cloudStatusEl.dataset.liveChecked;
+            refreshCloudSettingsUI();
+            if (window.chessHelperEngine?.onCloudConfigChanged) {
+                window.chessHelperEngine.onCloudConfigChanged();
+            }
+        }, { signal });
+    });
+    refreshCloudSettingsUI();
+
     uiEl('ch-btn-engine-settings').addEventListener('click', () => {
         engineSettingsOverlay.classList.add('visible');
+        if (cloudStatusEl) delete cloudStatusEl.dataset.liveChecked;
+        refreshCloudSettingsUI();
         if (normalizeEngineProvider(window.chessHelper.engineProvider) === 'mujahi') {
             runMujahiHealthCheck();
+        }
+        if (window.chessHelper.cloud?.enabled) {
+            runCloudCapabilitiesCheck();
         }
         if (window.chessHelper.streamerProof) pingStreamerCompanion();
     }, { signal });

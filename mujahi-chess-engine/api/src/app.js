@@ -53,6 +53,7 @@ function createApp({ config, engineManager, requestQueue }) {
         'X-Client-Session-Id',
         'X-License-Key',
         'X-Install-Id',
+        'X-Scan-Id',
         'Authorization',
       ],
       exposedHeaders: ['X-Moves-Remaining'],
@@ -66,6 +67,25 @@ function createApp({ config, engineManager, requestQueue }) {
 
   app.use('/health', createHealthRouter(engineManager, requestQueue, config));
   app.use('/v1/engine', createEngineRouter(engineManager, config));
+  app.get('/v1/cloud/capabilities', (req, res) => {
+    const status = engineManager.getStatus();
+    const queue = typeof requestQueue.getStats === 'function' ? requestQueue.getStats() : null;
+    res.json({
+      success: true,
+      ready: Boolean(status.ready),
+      engine: config.pinnedStockfish.brandName,
+      version: status.version,
+      tag: status.pinnedTag,
+      maxDepths: {
+        free: Math.min(15, config.engine.maxDepth),
+        temporary: Math.min(7, config.engine.maxDepth),
+        premium: config.engine.maxDepth,
+      },
+      features: ['analyze', 'soft-mistakes', 'sac-finder', 'move-lab', 'class-lab'],
+      keylessFreeSupported: true,
+      ...(queue ? { queue } : {}),
+    });
+  });
   app.post('/v1/auth/warm', licenseAuth.warmEngineLicense);
 
   const analyzeLimiter = createAnalysisRateLimiter(config);
