@@ -261,8 +261,10 @@ function getCloudConfig() {
     return { enabled, features };
 }
 function shouldUseCloudFor(feature) {
-    if (getEngineProvider() === 'mujahi') return true;
     const cloud = getCloudConfig();
+    if (feature === 'arrows') {
+        return Boolean((cloud.enabled && cloud.features?.arrows) || getEngineProvider() === 'mujahi');
+    }
     return Boolean(cloud.enabled && cloud.features?.[feature]);
 }
 function createCloudScanId(prefix = 'scan') {

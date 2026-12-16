@@ -2037,10 +2037,14 @@ function setupButtonEvents() {
             const res = window.chessHelperEngine?.testMujahiHealth
                 ? await window.chessHelperEngine.testMujahiHealth()
                 : { ok: false, error: 'Engine helper not ready.' };
-            if (res?.ok && res.payload?.engine?.ready) {
-                const eng = res.payload.engine;
+            const eng = res?.payload?.engine;
+            const engState = String(eng?.status || res?.payload?.status || '').toLowerCase();
+            if (res?.ok && (eng?.ready || res.payload?.status === 'ok')) {
                 mujahiStatusEl.style.color = '#4ade80';
-                mujahiStatusEl.textContent = `MUJAHI online · ${eng.version || 'Stockfish 19'} (${eng.tag || 'sf_19'})`;
+                mujahiStatusEl.textContent = `MUJAHI online · ${eng?.version || 'Stockfish 19'} (${eng?.tag || 'sf_19'})`;
+            } else if (res?.ok && ['starting', 'restarting', 'initializing'].includes(engState)) {
+                mujahiStatusEl.style.color = '#fbbf24';
+                mujahiStatusEl.textContent = 'MUJAHI waking up Stockfish… retry in a few seconds';
             } else {
                 mujahiStatusEl.style.color = '#f87171';
                 mujahiStatusEl.textContent = `MUJAHI error: ${res?.error || res?.payload?.error?.message || `HTTP ${res?.status || 0}`}`;
@@ -2124,16 +2128,23 @@ function setupButtonEvents() {
             const res = window.chessHelperEngine?.testMujahiCloudCapabilities
                 ? await window.chessHelperEngine.testMujahiCloudCapabilities()
                 : await window.chessHelperEngine?.testMujahiHealth?.();
-            if (res?.ok && (res.payload?.ready || res.payload?.engine?.ready)) {
+            const engineState = String(
+                res?.payload?.engineStatus || res?.payload?.engine?.status || res?.payload?.status || ''
+            ).toLowerCase();
+            if (res?.ok && (res.payload?.ready || res.payload?.engine?.ready || res.payload?.status === 'ok')) {
                 const maxFree = res.payload?.maxDepths?.free ?? 15;
                 const maxPrem = res.payload?.maxDepths?.premium ?? 20;
                 cloudStatusEl.style.color = res.payload?.legacyServer ? '#fbbf24' : '#4ade80';
                 cloudStatusEl.textContent = res.payload?.legacyServer
                     ? `Cloud online (update Render for keyless/ClassLab)`
                     : `Cloud online · ${getCloudTierLabel()} (Free D${maxFree} / Prem D${maxPrem})`;
+            } else if (res?.ok && ['starting', 'restarting', 'initializing'].includes(engineState)) {
+                cloudStatusEl.style.color = '#fbbf24';
+                cloudStatusEl.textContent = 'Cloud waking up Stockfish… retry in a few seconds';
             } else {
+                const detail = res?.error || res?.payload?.error?.message || (res?.status === 200 ? 'Stockfish not ready yet' : `HTTP ${res?.status || 0}`);
                 cloudStatusEl.style.color = '#f87171';
-                cloudStatusEl.textContent = `Cloud offline (${res?.error || `HTTP ${res?.status || 0}`}) · Local fallback ready`;
+                cloudStatusEl.textContent = `Cloud offline (${detail}) · Local fallback ready`;
             }
         } catch (err) {
             cloudStatusEl.style.color = '#f87171';

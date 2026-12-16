@@ -660,13 +660,24 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         if (res.status === 404) {
           const healthRes = await fetch(`${baseUrl}/health`, { headers: { Accept: 'application/json' } });
           const healthPayload = await healthRes.json().catch(() => null);
+          const engineReady = Boolean(
+            healthPayload?.engine?.ready ??
+            healthPayload?.ready ??
+            healthPayload?.status === 'ok'
+          );
+          const engineState = String(
+            healthPayload?.engine?.status || healthPayload?.status || ''
+          );
           sendResponse({
-            ok: healthRes.ok,
+            ok: healthRes.ok && Boolean(healthPayload),
             status: healthRes.status,
-            payload: healthRes.ok
+            ...(!healthPayload && healthRes.ok ? { error: 'Health check returned non-JSON response' } : {}),
+            payload: healthRes.ok && healthPayload
               ? {
                   success: true,
-                  ready: Boolean(healthPayload?.ready),
+                  ready: engineReady,
+                  engine: healthPayload.engine || { ready: engineReady, status: engineState },
+                  engineStatus: engineState,
                   legacyServer: true,
                   maxDepths: { free: 15, temporary: 7, premium: 20 },
                 }
