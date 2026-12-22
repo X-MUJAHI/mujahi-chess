@@ -27,9 +27,9 @@ function parseCorsOrigins(raw) {
 }
 
 function loadConfig() {
-  const maxDepth = parseIntEnv('ENGINE_MAX_DEPTH', 20, 1, 24);
+  const maxDepth = parseIntEnv('ENGINE_MAX_DEPTH', 20, 1, 245);
   const defaultDepth = Math.min(maxDepth, parseIntEnv('ENGINE_DEFAULT_DEPTH', 15, 1, maxDepth));
-  const maxTimeoutMs = parseIntEnv('ENGINE_MAX_TIMEOUT_MS', 180000, 1000, 600000);
+  const maxTimeoutMs = parseIntEnv('ENGINE_MAX_TIMEOUT_MS', 180000, 1000, 3600000);
   const rawTimeout = process.env.ENGINE_TIMEOUT_MS;
   let defaultTimeoutMs = 45000;
   if (rawTimeout !== undefined && rawTimeout !== '') {

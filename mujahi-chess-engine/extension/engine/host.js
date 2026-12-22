@@ -4,7 +4,7 @@
     const ALLOWED_PARENT_ORIGIN = 'https://www.chess.com';
     const ENGINE_URL = new URL('stockfish-19-lite-single.js', window.location.href).href;
     const WASM_URL = new URL('stockfish-19-lite-single.wasm', window.location.href).href;
-    const UCI_COMMAND_RE = /^(uci|isready|ucinewgame|stop|quit|position (?:fen .+|startpos(?: moves .*)?)|go (?:depth|movetime) \d+(?: searchmoves(?: [a-h][1-8][a-h][1-8][qrbn]?)+)?|setoption name [A-Za-z0-9 _]+ value \d+)$/;
+    const UCI_COMMAND_RE = /^(uci|isready|ucinewgame|stop|quit|position (?:fen .+|startpos(?: moves .*)?)|go (?:infinite|(?:depth|movetime) \d+)(?: searchmoves(?: [a-h][1-8][a-h][1-8][qrbn]?)+)?|setoption name [A-Za-z0-9 _]+ value (?:\d+|true|false))$/;
     const IS_IFRAME = (() => {
         try { return Boolean(window.parent && window.parent !== window); } catch (_) { return true; }
     })();

@@ -27,7 +27,11 @@ const _savedSacFinderModeRaw = localStorage.getItem('ch_sac_finder_mode') || 'ba
 const _savedSacFinderMode = ['strict', 'balanced', 'pure'].includes(_savedSacFinderModeRaw) ? _savedSacFinderModeRaw : 'balanced';
 const _savedSacFinderTrapCheck = localStorage.getItem('ch_sac_finder_trap_check') === 'true';
 const _savedClassLabDepthPresetRaw = localStorage.getItem('ch_class_lab_depth_preset') || 'green';
-const _savedClassLabDepthPreset = ['green', '12', '15', '18', '20'].includes(_savedClassLabDepthPresetRaw) ? _savedClassLabDepthPresetRaw : 'green';
+const _savedClassLabDepthPreset = ['green', '12', '15', '18', '20', '22', '24', '26', '28'].includes(_savedClassLabDepthPresetRaw) ? _savedClassLabDepthPresetRaw : 'green';
+const _savedMaxPotentialEnabled = localStorage.getItem('ch_max_potential_enabled') === 'true';
+const _savedLocalHashMbRaw = Number.parseInt(localStorage.getItem('ch_local_hash_mb') || '32', 10);
+const _savedLocalHashMb = [16, 32, 64, 128, 256].includes(_savedLocalHashMbRaw) ? _savedLocalHashMbRaw : 32;
+const _initialDepthInputMax = _savedMaxPotentialEnabled ? 245 : 20;
 function normalizeEngineProvider(provider) {
     if (provider === 'wasm') return 'wasm';
     if (provider === 'mujahi') return 'mujahi';
@@ -122,6 +126,10 @@ window.chessHelper = {
     },
     classLab: {
         depthPreset: _savedClassLabDepthPreset
+    },
+    maxPotential: {
+        enabled: _savedMaxPotentialEnabled,
+        hashMb: _savedLocalHashMb
     },
     arrows: {
         d15: { depth: _savedD15, show: _savedShowD15, color: '#4ade80' },
@@ -1459,7 +1467,7 @@ function initUI() {
                     <div style="display:flex; align-items:center; gap:7px; flex:1;">
                         <span style="width:9px; height:9px; border-radius:50%; flex-shrink:0; background:#4ade80; box-shadow:0 0 5px #4ade8088;"></span>
                         <span style="font-size:11px; color:var(--ch-text-secondary); width:26px;">D</span>
-                        <input type="number" id="ch-depth-d15" min="1" max="20" value="${_savedD15}" class="ch-input" style="width:48px; padding:4px 6px; font-size:12px; text-align:center;">
+                        <input type="number" id="ch-depth-d15" min="1" max="${_initialDepthInputMax}" value="${_savedD15}" class="ch-input" style="width:52px; padding:4px 6px; font-size:12px; text-align:center;">
                     </div>
                     <label class="ch-switch" style="transform:scale(0.72); transform-origin:right; margin:0; flex-shrink:0;">
                         <input type="checkbox" id="ch-show-d15" ${_savedShowD15 ? 'checked' : ''}>
@@ -1471,7 +1479,7 @@ function initUI() {
                     <div style="display:flex; align-items:center; gap:7px; flex:1;">
                         <span style="width:9px; height:9px; border-radius:50%; flex-shrink:0; background:#2dd4bf; box-shadow:0 0 5px #2dd4bf88;"></span>
                         <span style="font-size:11px; color:var(--ch-text-secondary); width:26px;">D</span>
-                        <input type="number" id="ch-depth-d10" min="1" max="20" value="${_savedD10}" class="ch-input" style="width:48px; padding:4px 6px; font-size:12px; text-align:center;">
+                        <input type="number" id="ch-depth-d10" min="1" max="${_initialDepthInputMax}" value="${_savedD10}" class="ch-input" style="width:52px; padding:4px 6px; font-size:12px; text-align:center;">
                     </div>
                     <label class="ch-switch" style="transform:scale(0.72); transform-origin:right; margin:0; flex-shrink:0;">
                         <input type="checkbox" id="ch-show-d10" ${_savedShowD10 ? 'checked' : ''}>
@@ -1483,7 +1491,7 @@ function initUI() {
                     <div style="display:flex; align-items:center; gap:7px; flex:1;">
                         <span style="width:9px; height:9px; border-radius:50%; flex-shrink:0; background:#38bdf8; box-shadow:0 0 5px #38bdf888;"></span>
                         <span style="font-size:11px; color:var(--ch-text-secondary); width:26px;">D</span>
-                        <input type="number" id="ch-depth-d5" min="1" max="20" value="${_savedD5}" class="ch-input" style="width:48px; padding:4px 6px; font-size:12px; text-align:center;">
+                        <input type="number" id="ch-depth-d5" min="1" max="${_initialDepthInputMax}" value="${_savedD5}" class="ch-input" style="width:52px; padding:4px 6px; font-size:12px; text-align:center;">
                     </div>
                     <label class="ch-switch" style="transform:scale(0.72); transform-origin:right; margin:0; flex-shrink:0;">
                         <input type="checkbox" id="ch-show-d5" ${_savedShowD5 ? 'checked' : ''}>
@@ -1684,7 +1692,11 @@ function initUI() {
                             <option value="12" ${_savedClassLabDepthPreset === '12' ? 'selected' : ''}>Depth 12 (Fast)</option>
                             <option value="15" ${_savedClassLabDepthPreset === '15' ? 'selected' : ''}>Depth 15 (Balanced)</option>
                             <option value="18" ${_savedClassLabDepthPreset === '18' ? 'selected' : ''}>Depth 18 (Deep)</option>
-                            <option value="20" ${_savedClassLabDepthPreset === '20' ? 'selected' : ''}>Depth 20 (Max)</option>
+                            <option value="20" ${_savedClassLabDepthPreset === '20' ? 'selected' : ''}>Depth 20</option>
+                            <option value="22" ${_savedClassLabDepthPreset === '22' ? 'selected' : ''} ${_savedMaxPotentialEnabled ? '' : 'disabled'}>Depth 22 (Max Potential)</option>
+                            <option value="24" ${_savedClassLabDepthPreset === '24' ? 'selected' : ''} ${_savedMaxPotentialEnabled ? '' : 'disabled'}>Depth 24 (Max Potential)</option>
+                            <option value="26" ${_savedClassLabDepthPreset === '26' ? 'selected' : ''} ${_savedMaxPotentialEnabled ? '' : 'disabled'}>Depth 26 (Max Potential)</option>
+                            <option value="28" ${_savedClassLabDepthPreset === '28' ? 'selected' : ''} ${_savedMaxPotentialEnabled ? '' : 'disabled'}>Depth 28 (Max Potential)</option>
                         </select>
                     </label>
                 </div>
@@ -1725,6 +1737,24 @@ function initUI() {
                 <button type="button" id="ch-btn-test-mujahi" class="ch-btn ch-btn-secondary" style="flex:0 0 auto; padding:5px 10px; font-size:10px; border-radius:8px;">Test MUJAHI</button>
             </div>
             <p class="ch-engine-provider-note">Switch anytime between Hosted API, MUJAHI API (progressive D5/D10/D15 SSE stream), or Local WASM (requires the two Stockfish files in <code>engine/</code>).</p>
+            <section class="ch-super-settings-group ch-autoplay-timing-group">
+                <div class="ch-super-settings-group-title">Full Potential / Compute Limits</div>
+                <label class="ch-autoplay-randomizer-toggle" for="ch-max-potential-enabled">
+                    <input type="checkbox" id="ch-max-potential-enabled" ${_savedMaxPotentialEnabled ? 'checked' : ''}>
+                    <span><strong>Max Potential Mode (Unlimited)</strong><small>Removes depth-20 &amp; timeout limits on Local Stockfish (up to D245, Skill 20, no limiter)</small></span>
+                </label>
+                <label class="ch-autoplay-source-field" for="ch-local-hash-mb" style="margin-top:8px;">
+                    <span>Local WASM Hash (Memory)</span>
+                    <select id="ch-local-hash-mb" class="ch-autoplay-source-select">
+                        <option value="16" ${_savedLocalHashMb === 16 ? 'selected' : ''}>16 MB (Default)</option>
+                        <option value="32" ${_savedLocalHashMb === 32 ? 'selected' : ''}>32 MB (Recommended)</option>
+                        <option value="64" ${_savedLocalHashMb === 64 ? 'selected' : ''}>64 MB (Deep)</option>
+                        <option value="128" ${_savedLocalHashMb === 128 ? 'selected' : ''}>128 MB (Heavy)</option>
+                        <option value="256" ${_savedLocalHashMb === 256 ? 'selected' : ''}>256 MB (Max Desktop)</option>
+                    </select>
+                </label>
+                <p class="ch-autoplay-delay-note" id="ch-max-potential-note">Runs Stockfish at full strength (Skill Level 20, UCI_LimitStrength off) and reuses Hash across moves until a new game starts.</p>
+            </section>
             <section class="ch-super-settings-group ch-autoplay-timing-group">
                 <div class="ch-super-settings-group-title">Cloud (MUJAHI Server)</div>
                 <label class="ch-autoplay-randomizer-toggle" for="ch-cloud-enabled">
@@ -2184,10 +2214,82 @@ function setupButtonEvents() {
     });
     refreshCloudSettingsUI();
 
+    const maxPotentialToggle = uiEl('ch-max-potential-enabled');
+    const localHashSelect = uiEl('ch-local-hash-mb');
+    const maxPotentialNote = uiEl('ch-max-potential-note');
+    const syncMaxPotentialUI = () => {
+        const enabled = Boolean(window.chessHelper.maxPotential?.enabled);
+        const hashMb = Number(window.chessHelper.maxPotential?.hashMb) || 32;
+        const maxDepth = enabled ? 245 : 20;
+        for (const key of ['d5', 'd10', 'd15']) {
+            const input = uiEl(`ch-depth-${key}`);
+            if (!input) continue;
+            input.max = String(maxDepth);
+            const cur = parseInt(input.value, 10) || 1;
+            if (cur > maxDepth) {
+                input.value = String(maxDepth);
+                window.chessHelper.arrows[key].depth = maxDepth;
+                localStorage.setItem(`ch_depth_${key}`, String(maxDepth));
+            }
+        }
+        const clSelect = uiEl('ch-class-lab-depth-preset');
+        if (clSelect) {
+            for (const d of ['22', '24', '26', '28']) {
+                const opt = clSelect.querySelector(`option[value="${d}"]`);
+                if (opt) opt.disabled = !enabled;
+            }
+            if (!enabled && ['22', '24', '26', '28'].includes(clSelect.value)) {
+                clSelect.value = '20';
+                window.chessHelper.classLab = { depthPreset: '20' };
+                localStorage.setItem('ch_class_lab_depth_preset', '20');
+            }
+        }
+        if (maxPotentialNote) {
+            maxPotentialNote.textContent = enabled
+                ? `UNLIMITED active: Local WASM allows up to D245 with NO search timeout (Hash ${hashMb} MB, Skill 20, limiter off). Deep depths (D24+) may take 10–60s+; Cloud keeps server limits.`
+                : `Standard limits active (max D20, Hash ${hashMb} MB, Skill 20, limiter off). Enable Max Potential Mode to remove depth & time limits on Local Stockfish.`;
+        }
+        syncClassLabSettingsAvailability();
+    };
+    if (maxPotentialToggle) {
+        maxPotentialToggle.addEventListener('change', (e) => {
+            const enabled = Boolean(e.target.checked);
+            window.chessHelper.maxPotential = {
+                enabled,
+                hashMb: Number(window.chessHelper.maxPotential?.hashMb) || 32
+            };
+            localStorage.setItem('ch_max_potential_enabled', String(enabled));
+            syncMaxPotentialUI();
+            if (window.chessHelperEngine?.onMaxPotentialConfigChanged) {
+                window.chessHelperEngine.onMaxPotentialConfigChanged();
+            }
+            if (window.chessHelperEngine?.refreshMoveLabCard) window.chessHelperEngine.refreshMoveLabCard();
+            if (window.chessHelperEngine?.refreshClassLabCard) window.chessHelperEngine.refreshClassLabCard();
+        }, { signal });
+    }
+    if (localHashSelect) {
+        localHashSelect.addEventListener('change', (e) => {
+            const parsed = Number.parseInt(e.target.value, 10);
+            const hashMb = [16, 32, 64, 128, 256].includes(parsed) ? parsed : 32;
+            e.target.value = String(hashMb);
+            window.chessHelper.maxPotential = {
+                enabled: Boolean(window.chessHelper.maxPotential?.enabled),
+                hashMb
+            };
+            localStorage.setItem('ch_local_hash_mb', String(hashMb));
+            syncMaxPotentialUI();
+            if (window.chessHelperEngine?.onMaxPotentialConfigChanged) {
+                window.chessHelperEngine.onMaxPotentialConfigChanged();
+            }
+        }, { signal });
+    }
+    syncMaxPotentialUI();
+
     uiEl('ch-btn-engine-settings').addEventListener('click', () => {
         engineSettingsOverlay.classList.add('visible');
         if (cloudStatusEl) delete cloudStatusEl.dataset.liveChecked;
         refreshCloudSettingsUI();
+        syncMaxPotentialUI();
         if (normalizeEngineProvider(window.chessHelper.engineProvider) === 'mujahi') {
             runMujahiHealthCheck();
         }
@@ -2370,7 +2472,9 @@ function setupButtonEvents() {
             const message = provider === 'wasm'
                 ? 'Local Stockfish 19 Lite is selected. The engine will load when the next position is analysed. Make sure both Stockfish files are in the extension/engine folder.'
                 : provider === 'mujahi'
-                    ? 'MUJAHI Stockfish 19 API is selected. Positions will stream progressively (D5/D10/D15) from your MUJAHI Render backend.'
+                    ? (window.chessHelper.cloud?.enabled
+                        ? 'MUJAHI Stockfish 19 API is selected. Checked tools in the Cloud section will route to your MUJAHI Render backend; unchecked tools use Local WASM.'
+                        : 'MUJAHI Stockfish 19 API is selected, but Cloud routing is currently OFF. Turn on "Enable Cloud routing" (and check the tools you want) in Settings to use Cloud; otherwise Local WASM is used.')
                     : 'StockfishOnline Hosted API is selected. Analysis will use the existing online engine service.';
             window.showCustomModal('Analysis engine changed', message);
         }, { signal });
@@ -2550,7 +2654,10 @@ function setupButtonEvents() {
     syncClassLabSettingsAvailability();
     if (classLabDepthSelect) {
         classLabDepthSelect.addEventListener('change', (e) => {
-            const preset = ['green', '12', '15', '18', '20'].includes(e.target.value) ? e.target.value : 'green';
+            const allowedPresets = window.chessHelper.maxPotential?.enabled
+                ? ['green', '12', '15', '18', '20', '22', '24', '26', '28']
+                : ['green', '12', '15', '18', '20'];
+            const preset = allowedPresets.includes(e.target.value) ? e.target.value : 'green';
             e.target.value = preset;
             window.chessHelper.classLab = { depthPreset: preset };
             localStorage.setItem('ch_class_lab_depth_preset', preset);
@@ -2652,7 +2759,8 @@ function setupButtonEvents() {
         const lsShowKey  = `ch_show_${key}`;
 
         uiEl(`ch-depth-${key}`).addEventListener('change', (e) => {
-            const val = Math.max(1, Math.min(20, parseInt(e.target.value) || 1));
+            const maxDepth = window.chessHelper.maxPotential?.enabled ? 245 : 20;
+            const val = Math.max(1, Math.min(maxDepth, parseInt(e.target.value) || 1));
             e.target.value = val;
             window.chessHelper.arrows[key].depth = val;
             localStorage.setItem(lsDepthKey, val);

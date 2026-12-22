@@ -227,8 +227,56 @@ function getMujahiBaseUrl() {
     } catch (_) {}
     return baseUrl;
 }
+const LOCAL_HASH_ALLOWED = [16, 32, 64, 128, 256];
+const STOCKFISH_MAX_ROOT_DEPTH = 245;
+let localEngineAppliedHashMb = null;
+let localEngineNeedsNewGame = false;
+
+function getMaxPotentialConfig() {
+    const mp = window.chessHelper?.maxPotential;
+    let enabled = false;
+    let hashMb = 32;
+    try {
+        enabled = mp ? Boolean(mp.enabled) : localStorage.getItem('ch_max_potential_enabled') === 'true';
+        const rawHash = mp ? Number.parseInt(mp.hashMb, 10) : Number.parseInt(localStorage.getItem('ch_local_hash_mb') || '32', 10);
+        hashMb = LOCAL_HASH_ALLOWED.includes(rawHash) ? rawHash : 32;
+    } catch (_) {
+        enabled = Boolean(mp?.enabled);
+        const rawHash = Number.parseInt(mp?.hashMb, 10);
+        hashMb = LOCAL_HASH_ALLOWED.includes(rawHash) ? rawHash : 32;
+    }
+    return { enabled, hashMb };
+}
+function getMaxAllowedLocalDepth() {
+    return getMaxPotentialConfig().enabled ? STOCKFISH_MAX_ROOT_DEPTH : 20;
+}
+function getCloudRequestTimeoutMs(standardMs) {
+    return getMaxPotentialConfig().enabled ? 180000 : standardMs;
+}
+function onMaxPotentialConfigChanged() {
+    const { enabled, hashMb } = getMaxPotentialConfig();
+    if (mujahiProvider) mujahiProvider.timeoutMs = enabled ? 180000 : 45000;
+    fenCache.clear();
+    engineInFlight.clear();
+    moveLabCache.clear();
+    classLabCache.clear();
+    if (localEngineHostReady && (localEnginePort || localEngineFrame?.contentWindow) && !localEngineActiveSearch && localEngineAppliedHashMb !== hashMb) {
+        try {
+            localEnginePost({ type: 'command', command: `setoption name Hash value ${hashMb}` });
+            localEnginePost({ type: 'command', command: 'isready' });
+            localEngineAppliedHashMb = hashMb;
+        } catch (_) {}
+    }
+    if (activeAnalysisController) activeAnalysisController.abort();
+    activeAnalysisController = new AbortController();
+    analysisGeneration++;
+    activeAnalysisFen = '';
+    lastProcessedFen = '';
+    setTimeout(() => scheduleTurnCheck(), 0);
+}
 function getMujahiProvider() {
     const baseUrl = getMujahiBaseUrl();
+    const desiredTimeoutMs = getCloudRequestTimeoutMs(45000);
     if (mujahiProvider && mujahiProvider.baseUrl !== baseUrl) {
         mujahiProvider.cancelAll();
         mujahiProvider = null;
@@ -238,9 +286,11 @@ function getMujahiProvider() {
             baseUrl,
             debounceMs: 25,
             useSseStream: true,
-            timeoutMs: 45000
+            timeoutMs: desiredTimeoutMs
         });
-        mujahiProvider.warmLicenseKey?.();
+        if (getCloudConfig().enabled) mujahiProvider.warmLicenseKey?.();
+    } else if (mujahiProvider) {
+        mujahiProvider.timeoutMs = desiredTimeoutMs;
     }
     return mujahiProvider;
 }
@@ -262,10 +312,8 @@ function getCloudConfig() {
 }
 function shouldUseCloudFor(feature) {
     const cloud = getCloudConfig();
-    if (feature === 'arrows') {
-        return Boolean((cloud.enabled && cloud.features?.arrows) || getEngineProvider() === 'mujahi');
-    }
-    return Boolean(cloud.enabled && cloud.features?.[feature]);
+    if (!cloud.enabled) return false;
+    return Boolean(cloud.features?.[feature]);
 }
 function createCloudScanId(prefix = 'scan') {
     const rand = Math.random().toString(36).slice(2, 8);
@@ -335,9 +383,8 @@ function getAllowedCloudDepthCap() {
 }
 function warmMujahiKey(licenseKey = null, force = false) {
     try {
-        const provider = getEngineProvider();
         const cloud = getCloudConfig();
-        if (provider !== 'mujahi' && !cloud.enabled && !force) return;
+        if (!cloud.enabled && !force) return;
         const adapter = getMujahiProvider();
         adapter?.warmLicenseKey?.(licenseKey || getActiveLicenseKey(), { force });
     } catch (_) {}
@@ -454,6 +501,12 @@ function onCloudConfigChanged() {
     if (cloud.enabled) {
         hasShownMujahiError = false;
         warmMujahiKey(null, true);
+    } else {
+        mujahiProvider?.cancelAll();
+        if (softMistakesController) { softMistakesController.abort(); softMistakesController = null; }
+        if (sacFinderController) { sacFinderController.abort(); sacFinderController = null; }
+        if (moveLabController) { moveLabController.abort(); moveLabController = null; }
+        if (classLabController) { classLabController.abort(); classLabController = null; }
     }
     if (activeAnalysisController) activeAnalysisController.abort();
     activeAnalysisController = new AbortController();
@@ -563,6 +616,7 @@ function localEngineAbortError() {
     return error;
 }
 function waitForLocalEngineLine(predicate, timeoutMs = 20000) {
+    const effectiveTimeout = getMaxPotentialConfig().enabled && timeoutMs > 0 ? 0 : timeoutMs;
     return new Promise((resolve, reject) => {
         let timer = null;
         const listener = (line, error) => {
@@ -574,7 +628,9 @@ function waitForLocalEngineLine(predicate, timeoutMs = 20000) {
             if (timer) clearTimeout(timer);
         };
         localEngineLineListeners.add(listener);
-        timer = setTimeout(() => { cleanup(); reject(new Error('Timed out waiting for Stockfish UCI response.')); }, timeoutMs);
+        if (effectiveTimeout > 0) {
+            timer = setTimeout(() => { cleanup(); reject(new Error('Timed out waiting for Stockfish UCI response.')); }, effectiveTimeout);
+        }
     });
 }
 function rejectLocalEngineLineWaiters(error) {
@@ -666,7 +722,9 @@ function startIframeLocalEngineHost() {
     frame.src = chrome.runtime.getURL(LOCAL_ENGINE_HOST_PATH);
     localEngineFrame = frame;
     if (localEngineHostTimer) clearTimeout(localEngineHostTimer);
-    localEngineHostTimer = setTimeout(() => failLocalEngine(new Error(`Could not load ${LOCAL_ENGINE_HOST_PATH}. Check that the engine host files are present in the extension package.`)), 20000);
+    if (!getMaxPotentialConfig().enabled) {
+        localEngineHostTimer = setTimeout(() => failLocalEngine(new Error(`Could not load ${LOCAL_ENGINE_HOST_PATH}. Check that the engine host files are present in the extension package.`)), 20000);
+    }
     (document.documentElement || document.body).appendChild(frame);
 }
 function processLocalEngineHostPayload(data) {
@@ -779,9 +837,14 @@ async function initializeLocalEngine() {
     await ensureLocalEngineHost();
     if (localEngineUciPromise) return localEngineUciPromise;
     localEngineUciPromise = (async () => {
+        const { hashMb } = getMaxPotentialConfig();
         const uciOk = waitForLocalEngineLine(line => line === 'uciok');
         localEnginePost({ type: 'command', command: 'uci' });
         await uciOk;
+        localEnginePost({ type: 'command', command: `setoption name Hash value ${hashMb}` });
+        localEnginePost({ type: 'command', command: 'setoption name Skill Level value 20' });
+        localEnginePost({ type: 'command', command: 'setoption name UCI_LimitStrength value false' });
+        localEngineAppliedHashMb = hashMb;
         const readyOk = waitForLocalEngineLine(line => line === 'readyok');
         localEnginePost({ type: 'command', command: 'isready' });
         await readyOk;
@@ -974,6 +1037,25 @@ async function pumpLocalWasmQueue() {
         await initializeLocalEngine();
         if (localEngineActiveSearch !== job || job.finished) return;
         if (!job.waiters.length) { finishLocalWasmSearch(job, null); return; }
+        const { hashMb } = getMaxPotentialConfig();
+        let needsReadySync = false;
+        if (localEngineAppliedHashMb !== hashMb) {
+            localEnginePost({ type: 'command', command: `setoption name Hash value ${hashMb}` });
+            localEngineAppliedHashMb = hashMb;
+            needsReadySync = true;
+        }
+        if (localEngineNeedsNewGame) {
+            localEnginePost({ type: 'command', command: 'ucinewgame' });
+            localEngineNeedsNewGame = false;
+            needsReadySync = true;
+        }
+        if (needsReadySync) {
+            const readyOk = waitForLocalEngineLine(line => line === 'readyok');
+            localEnginePost({ type: 'command', command: 'isready' });
+            await readyOk;
+            if (localEngineActiveSearch !== job || job.finished) return;
+            if (!job.waiters.length) { finishLocalWasmSearch(job, null); return; }
+        }
         job.started = true;
         job.startedDepth = job.maxDepth;
         if (job.isMultiPv) {
@@ -995,6 +1077,7 @@ function runLocalWasmMultiPv(fen, { depth = 7, multiPv = 24, searchMoves = null,
     if (signal?.aborted) return Promise.reject(localEngineAbortError());
     if (localEngineFailure) return Promise.reject(localEngineFailure);
     const clampedMultiPv = Math.max(1, Math.min(40, Number.parseInt(multiPv, 10) || 1));
+    const maxDepthCap = getMaxAllowedLocalDepth();
     const safeMoves = Array.isArray(searchMoves)
         ? searchMoves.filter(m => /^[a-h][1-8][a-h][1-8][qrbn]?$/.test(String(m || '')))
         : null;
@@ -1002,7 +1085,7 @@ function runLocalWasmMultiPv(fen, { depth = 7, multiPv = 24, searchMoves = null,
         const job = {
             isMultiPv: true,
             fen,
-            maxDepth: Math.max(1, Math.min(20, Number.parseInt(depth, 10) || 7)),
+            maxDepth: Math.max(1, Math.min(maxDepthCap, Number.parseInt(depth, 10) || 7)),
             multiPv: clampedMultiPv,
             searchMoves: safeMoves,
             multiPvByDepth: new Map(),
@@ -1802,7 +1885,7 @@ function fetchMujahiSoftMistakes(fen, cfg, signal, scanId = '') {
             minDropCp: cfg.minDropCp,
             maxDropCp: cfg.maxDropCp,
             maxResults: cfg.maxResults,
-            timeoutMs: 30000,
+            timeoutMs: getCloudRequestTimeoutMs(30000),
             licenseKey: getActiveLicenseKey(),
             installId: getInstallId(),
             ...(scanId ? { scanId } : {})
@@ -3049,7 +3132,7 @@ function fetchMujahiSacFinder(fen, cfg, signal, scanId = '') {
             minAdvantageCp: cfg.minAdvantageCp,
             maxResults: cfg.maxResults,
             trapCheck: Boolean(cfg.trapCheck),
-            timeoutMs: 60000,
+            timeoutMs: getCloudRequestTimeoutMs(60000),
             licenseKey: getActiveLicenseKey(),
             installId: getInstallId(),
             ...(scanId ? { scanId } : {})
@@ -3307,7 +3390,7 @@ function getMoveLabConfig() {
     const cfg = window.chessHelper || {};
     const rawD15 = cfg.arrows?.d15?.depth ?? localStorage.getItem('ch_depth_d15');
     const parsedDepth = Number.parseInt(rawD15, 10);
-    const depth = Math.max(1, Math.min(20, Number.isFinite(parsedDepth) ? parsedDepth : 15));
+    const depth = Math.max(1, Math.min(getMaxAllowedLocalDepth(), Number.isFinite(parsedDepth) ? parsedDepth : 15));
     return {
         enabled: cfg.masterToggle !== false && !!cfg.superModeEnabled && !!cfg.superModeFeatures?.moveLab,
         depth
@@ -3653,7 +3736,7 @@ function fetchMujahiMoveLab(fen, uci, depth, signal, scanId = '') {
             fen,
             move: uci,
             depth,
-            timeoutMs: 45000,
+            timeoutMs: getCloudRequestTimeoutMs(45000),
             licenseKey: getActiveLicenseKey(),
             installId: getInstallId(),
             ...(scanId ? { scanId } : {})
@@ -3976,12 +4059,16 @@ async function analyzeMoveLab(rawInput) {
 function getClassLabConfig() {
     const cfg = window.chessHelper || {};
     const presetRaw = cfg.classLab?.depthPreset || localStorage.getItem('ch_class_lab_depth_preset') || 'green';
-    const depthPreset = ['green', '12', '15', '18', '20'].includes(presetRaw) ? presetRaw : 'green';
+    const maxAllowedDepth = getMaxAllowedLocalDepth();
+    const allowedPresets = getMaxPotentialConfig().enabled
+        ? ['green', '12', '15', '18', '20', '22', '24', '26', '28']
+        : ['green', '12', '15', '18', '20'];
+    const depthPreset = allowedPresets.includes(presetRaw) ? presetRaw : 'green';
     const rawGreen = cfg.arrows?.d15?.depth ?? localStorage.getItem('ch_depth_d15');
     const parsedGreen = Number.parseInt(rawGreen, 10);
-    const greenDepth = Math.max(1, Math.min(20, Number.isFinite(parsedGreen) ? parsedGreen : 15));
+    const greenDepth = Math.max(1, Math.min(maxAllowedDepth, Number.isFinite(parsedGreen) ? parsedGreen : 15));
     const chosenDepth = depthPreset === 'green' ? greenDepth : Number.parseInt(depthPreset, 10);
-    const effectiveDepth = Math.max(6, Math.min(20, Number.isFinite(chosenDepth) ? chosenDepth : 15));
+    const effectiveDepth = Math.max(6, Math.min(maxAllowedDepth, Number.isFinite(chosenDepth) ? chosenDepth : 15));
     return {
         enabled: cfg.masterToggle !== false && !!cfg.superModeEnabled && !!cfg.superModeFeatures?.classLab,
         depthPreset,
@@ -4305,7 +4392,7 @@ function fetchMujahiClassLab(fen, cfg, signal, scanId = '') {
             fen,
             depth: cfg.effectiveDepth,
             maxResults: cfg.maxResults,
-            timeoutMs: 90000,
+            timeoutMs: getCloudRequestTimeoutMs(90000),
             licenseKey: getActiveLicenseKey(),
             installId: getInstallId(),
             ...(scanId ? { scanId } : {})
@@ -4329,9 +4416,9 @@ function fetchMujahiClassLab(fen, cfg, signal, scanId = '') {
 }
 
 async function runLocalWasmClassLab(fen, cfg, signal) {
-    const effectiveDepth = Math.max(6, Math.min(20, Number(cfg.effectiveDepth) || 15));
-    const shallowDepth = Math.min(4, Math.max(2, effectiveDepth - 6));
-    const oppDepth = Math.min(12, Math.max(7, effectiveDepth - 4));
+    const effectiveDepth = Math.max(6, Math.min(getMaxAllowedLocalDepth(), Number(cfg.effectiveDepth) || 15));
+    const shallowDepth = Math.min(6, Math.max(2, effectiveDepth - 6));
+    const oppDepth = Math.min(18, Math.max(7, effectiveDepth - 4));
     const maxResults = Number.isInteger(cfg.maxResults) ? cfg.maxResults : 4;
 
     const legalPos = generateLegalMovesFromFen(fen);
@@ -4858,7 +4945,7 @@ async function fetchEngineBestMove(fen, depth, signal = null, { scanId = '' } = 
                 return handleMujahiError(err);
             }
         }
-        if (provider === 'wasm') {
+        if (provider === 'wasm' || provider === 'mujahi') {
             return await fetchLocalWasmBestMove(fen, depth, signal, cacheKey);
         }
         const url = `https://stockfish.online/api/s/v2.php?fen=${encodeURIComponent(fen)}&depth=${depth}`;
@@ -4927,6 +5014,7 @@ function resetLocalEngineRuntime({ terminate = true, error = localEngineAbortErr
     localEngineHostReady = false;
     localEngineHostPromise = null;
     localEngineUciPromise = null;
+    localEngineAppliedHashMb = null;
     localEngineFailure = null;
     updateLocalEngineKeepalive();
 }
@@ -4953,7 +5041,7 @@ function setEngineProvider(provider) {
         resetLocalEngineRuntime({ terminate: false, error: localEngineAbortError() });
         hasShownLocalEngineError = false;
     }
-    if (next === 'mujahi') {
+    if (next === 'mujahi' && getCloudConfig().enabled) {
         hasShownMujahiError = false;
         warmMujahiKey(null, true);
     }
@@ -5689,7 +5777,7 @@ function requestSuperModeOpponentBestMove(fen) {
     const arrows = window.chessHelper?.arrows || {};
     const visibleDepths = ['d5','d10','d15'].filter(key => arrows[key]?.show).map(key => Number(arrows[key]?.depth) || 0);
     const fallbackDepth = Number(arrows.d10?.depth) || 10;
-    const depth = Math.max(1, Math.min(20, Math.max(0, ...visibleDepths) || fallbackDepth));
+    const depth = Math.max(1, Math.min(getMaxAllowedLocalDepth(), Math.max(0, ...visibleDepths) || fallbackDepth));
     fetchEngineBestMove(fen, depth, controller.signal).then(move => {
         const currentFeatures = getSuperModeConfig().features || {};
         const stillNeeded = currentFeatures.opponentBestMove || currentFeatures.evaluation || currentFeatures.mate || currentFeatures.moveQuality || currentFeatures.blunders || currentFeatures.evalDrop || currentFeatures.ponderArrow || currentFeatures.pvLine || currentFeatures.depthConsensus || currentFeatures.winChance || currentFeatures.engineTelemetry || currentFeatures.evalGraph;
@@ -5851,6 +5939,7 @@ function checkForGameEnd() {
     const gameOverModal = document.querySelector('.game-over-modal, .board-dialog-component, .game-result');
     if (gameOverModal && !checkmateShown) {
         checkmateShown = true;
+        localEngineNeedsNewGame = true;
         clearFenCache();
         const isPremium = hasPremiumAccess();
         if (!isPremium && window.showCustomModal) {
@@ -6142,6 +6231,8 @@ window.chessHelperEngine = {
     testMujahiHealth: testMujahiHealth,
     testMujahiCloudCapabilities: testMujahiCloudCapabilities,
     onCloudConfigChanged: onCloudConfigChanged,
+    onMaxPotentialConfigChanged: onMaxPotentialConfigChanged,
+    getMaxPotentialConfig: getMaxPotentialConfig,
     getCloudConfig: getCloudConfig,
     shouldUseCloudFor: shouldUseCloudFor,
     warmMujahiKey: warmMujahiKey,
