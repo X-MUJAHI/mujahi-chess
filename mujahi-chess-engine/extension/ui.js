@@ -2214,6 +2214,25 @@ function setupButtonEvents() {
     });
     refreshCloudSettingsUI();
 
+    const classLabSettingsOptions = uiEl('ch-class-lab-settings-options');
+    const classLabDepthSelect = uiEl('ch-class-lab-depth-preset');
+    const classLabSettingsNote = uiEl('ch-class-lab-settings-note');
+    const syncClassLabSettingsAvailability = () => {
+        if (classLabSettingsOptions) {
+            classLabSettingsOptions.dataset.disabled = String(!window.chessHelper.superModeFeatures.classLab);
+        }
+        const preset = window.chessHelper.classLab?.depthPreset || 'green';
+        const greenDepth = window.chessHelper.arrows?.d15?.depth || _savedD15;
+        if (classLabDepthSelect) {
+            const greenOpt = classLabDepthSelect.querySelector('option[value="green"]');
+            if (greenOpt) greenOpt.textContent = `Follow Green (D${greenDepth})`;
+        }
+        if (classLabSettingsNote) {
+            const depthDesc = preset === 'green' ? `green arrow depth (currently D${greenDepth})` : `preset depth D${preset}`;
+            classLabSettingsNote.textContent = `Experimental Chess.com-style classifier for Brilliant (!!), Great (!), and Tricky (🎭) moves. Uses ${depthDesc}.`;
+        }
+    };
+
     const maxPotentialToggle = uiEl('ch-max-potential-enabled');
     const localHashSelect = uiEl('ch-local-hash-mb');
     const maxPotentialNote = uiEl('ch-max-potential-note');
@@ -2633,24 +2652,6 @@ function setupButtonEvents() {
         }, { signal });
     }
 
-    const classLabSettingsOptions = uiEl('ch-class-lab-settings-options');
-    const classLabDepthSelect = uiEl('ch-class-lab-depth-preset');
-    const classLabSettingsNote = uiEl('ch-class-lab-settings-note');
-    const syncClassLabSettingsAvailability = () => {
-        if (classLabSettingsOptions) {
-            classLabSettingsOptions.dataset.disabled = String(!window.chessHelper.superModeFeatures.classLab);
-        }
-        const preset = window.chessHelper.classLab?.depthPreset || 'green';
-        const greenDepth = window.chessHelper.arrows?.d15?.depth || _savedD15;
-        if (classLabDepthSelect) {
-            const greenOpt = classLabDepthSelect.querySelector('option[value="green"]');
-            if (greenOpt) greenOpt.textContent = `Follow Green (D${greenDepth})`;
-        }
-        if (classLabSettingsNote) {
-            const depthDesc = preset === 'green' ? `green arrow depth (currently D${greenDepth})` : `preset depth D${preset}`;
-            classLabSettingsNote.textContent = `Experimental Chess.com-style classifier for Brilliant (!!), Great (!), and Tricky (🎭) moves. Uses ${depthDesc}.`;
-        }
-    };
     syncClassLabSettingsAvailability();
     if (classLabDepthSelect) {
         classLabDepthSelect.addEventListener('change', (e) => {
